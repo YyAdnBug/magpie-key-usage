@@ -1,0 +1,74 @@
+{
+  "name": "magpie-key-usage",
+  "version": "0.2.0",
+  "description": "A page in Magpie's window: token usage by gateway key, then by model, for today, the last 7 days and this month side by side.",
+  "type": "module",
+  "main": "./index.mjs",
+  "files": [
+    "index.mjs",
+    "serve.mjs",
+    "lib",
+    "page",
+    "ui",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "start": "node serve.mjs",
+    "test": "node --test test/*.test.mjs"
+  },
+  "engines": {
+    "node": ">=18",
+    "magpie": ">=0.1.1340"
+  },
+  "keywords": [
+    "magpie",
+    "magpie-page",
+    "magpie-plugin",
+    "usage",
+    "gateway-key",
+    "tokens",
+    "cost"
+  ],
+  "license": "MIT",
+  "author": "YyAdnBug",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/YyAdnBug/magpie-key-usage.git"
+  },
+  "homepage": "https://github.com/YyAdnBug/magpie-key-usage#readme",
+  "bugs": {
+    "url": "https://github.com/YyAdnBug/magpie-key-usage/issues"
+  },
+  "magpie": {
+    "name": "Key 用量 / Key usage",
+    "summary": {
+      "en": "Token usage by gateway key, down to each key's models, with today, the last 7 days and this month side by side; also by model, upstream account and agent, with a daily chart for the month.",
+      "zh": "按网关 Key 统计 Token 用量，可展开到每个 Key 用的模型；今天、近 7 天、本月并排对比，也可按模型、上游账号和 Agent 查看，附本月每日趋势。"
+    },
+    "page": {
+      "title": "Key usage",
+      "titles": {
+        "en": "Key usage",
+        "zh": "Key 用量",
+        "zh-TW": "Key 用量",
+        "ja": "キー別使用量"
+      },
+      "file": "page/index.html",
+      "icon": "page/icon.svg",
+      "service": {
+        "port": 3517,
+        "option": "port"
+      }
+    },
+    "permissions": [],
+    "options": {
+      "port": 3517,
+      "magpie": "",
+      "dir": "",
+      "currency": "auto",
+      "allowHosts": "",
+      "trustProxy": true
+    }
+  }
+}
