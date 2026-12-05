@@ -12,7 +12,7 @@ import { fileURLToPath } from "node:url";
 // src/shared/types.ts
 var WINDOWS = ["today", "week", "month"];
 var DIMS = ["key", "model", "upstream", "agent"];
-var RANGE_PRESETS = ["today", "yesterday", "7d", "30d", "90d", "month", "lastMonth", "all", "custom"];
+var RANGE_PRESETS = ["today", "yesterday", "7d", "14d", "30d", "90d", "month", "lastMonth", "all", "custom"];
 
 // src/shared/zone.ts
 var parts = /* @__PURE__ */ new Map();
@@ -92,11 +92,11 @@ function startOf(a, zone) {
 var HOUR = 36e5;
 var DAY_RE = /^\d{4}-\d{2}-\d{2}$/;
 function parseRange(q) {
-  const preset = RANGE_PRESETS.includes(String(q.range)) ? q.range : "30d";
+  const preset = RANGE_PRESETS.includes(String(q.range)) ? q.range : "today";
   if (preset !== "custom") return { preset };
   const from = DAY_RE.test(String(q.from)) ? String(q.from) : "";
   const to = DAY_RE.test(String(q.to)) ? String(q.to) : "";
-  if (!from || !to) return { preset: "30d" };
+  if (!from || !to) return { preset: "today" };
   return from <= to ? { preset, from, to } : { preset, from: to, to: from };
 }
 var ymd = (k) => {
@@ -116,6 +116,9 @@ function resolveRange(spec, now, zone, first) {
       break;
     case "7d":
       a = addDays(today, -6);
+      break;
+    case "14d":
+      a = addDays(today, -13);
       break;
     case "90d":
       a = addDays(today, -89);
@@ -209,6 +212,8 @@ function cutRange(r, zone) {
 var NO_KEY = "none";
 var HOUR2 = 36e5;
 var RECENT = 120;
+var TOP = 10;
+var NIGHT_TURN = 5 * 60;
 var KEYS = [...WINDOWS, "range"];
 var CHILD = { key: "model", model: "key", upstream: "model", agent: "model" };
 function periods(now, zone) {
@@ -333,12 +338,55 @@ function finish(map, withChildren) {
   );
   return rows;
 }
-function aggregate(calls, options) {
+function recentOf(c) {
+  const k = keyOf(c, "key");
+  return {
+    t: c.t.toISOString(),
+    key: k.id,
+    keyName: k.label,
+    model: keyOf(c, "model").id,
+    upstreamName: keyOf(c, "upstream").label,
+    agent: c.agent,
+    input: c.input,
+    output: c.output,
+    cacheRead: c.cacheRead,
+    cacheWrite: c.cacheWrite,
+    cost: c.cost,
+    failed: c.failed,
+    handedOn: c.handedOn
+  };
+}
+function matches(c, f) {
+  if (!f) return true;
+  if (f.key && keyOf(c, "key").id !== f.key) return false;
+  if (f.model && keyOf(c, "model").id !== f.model) return false;
+  return true;
+}
+var callTokens = (c) => c.input + c.output + c.cacheRead + c.cacheWrite;
+function keepTop(list, c, v, n = TOP) {
+  if (list.length >= n && v <= list[list.length - 1].v) return;
+  let i = list.length;
+  while (i > 0 && list[i - 1].v < v) i -= 1;
+  list.splice(i, 0, { c, v });
+  if (list.length > n) list.pop();
+}
+function longestRun(active) {
+  let best = 0;
+  let run2 = 0;
+  for (const a of active) {
+    run2 = a ? run2 + 1 : 0;
+    if (run2 > best) best = run2;
+  }
+  return best;
+}
+function aggregate(all, options) {
   const zone = options.timeZone;
   const now = options.now ?? Date.now();
   const p = periods(now, zone);
-  const firstDay = options.firstDay ?? (calls.length ? dayKey(Math.min(...calls.map((c) => c.t.getTime())), zone) : void 0);
-  const r = resolveRange(options.range ?? { preset: "30d" }, now, zone, firstDay);
+  const firstDay = options.firstDay ?? (all.length ? dayKey(all.reduce((m, c) => Math.min(m, c.t.getTime()), Infinity), zone) : void 0);
+  const filter = options.filter?.key || options.filter?.model ? options.filter : void 0;
+  const calls = filter ? all.filter((c) => matches(c, filter)) : all;
+  const r = resolveRange(options.range ?? { preset: "today" }, now, zone, firstDay);
   const cut = cutRange(r, zone);
   const nb = cut.buckets.length;
   const totals = blankWindows();
@@ -361,6 +409,27 @@ function aggregate(calls, options) {
   const heat = blankSeries(7 * 24);
   const recent = [];
   let counted = 0;
+  const dayList = [];
+  for (let i = 0; i < Math.min(r.days, 1200); i += 1) dayList.push(keyOfYmd(addDays(r.fromYmd, i)));
+  const dayIdx = new Map(dayList.map((k, i) => [k, i]));
+  const days = dayList.map((day) => ({ day, tokens: 0, calls: 0, cost: 0, errors: 0, top: "" }));
+  const dayModels = /* @__PURE__ */ new Map();
+  const topCost = [];
+  const topTokens = [];
+  let latest = null;
+  let earliest = null;
+  let night = 0;
+  let weekend = 0;
+  const sinceMidnight = now - p.today;
+  const usualStarts = /* @__PURE__ */ new Map();
+  for (let k = 1; k <= 7; k += 1) {
+    const d = addDays(p.todayYmd, -k);
+    usualStarts.set(keyOfYmd(d), startOf(d, zone));
+  }
+  const firstUsual = startOf(addDays(p.todayYmd, -7), zone);
+  const todayBy = { key: /* @__PURE__ */ new Map(), model: /* @__PURE__ */ new Map() };
+  const usualBy = { key: /* @__PURE__ */ new Map(), model: /* @__PURE__ */ new Map() };
+  const bump = (m, id, v) => m.set(id, (m.get(id) ?? 0) + v);
   const prevIndex = (t) => r.prev ? cut.index(t - r.prev.from + r.from) : -1;
   for (const c of calls) {
     const t = c.t.getTime();
@@ -390,6 +459,19 @@ function aggregate(calls, options) {
         }
       }
     }
+    if (t >= firstUsual) {
+      const v = callTokens(c);
+      if (t >= p.today) {
+        bump(todayBy.key, parts2.key.id, v);
+        bump(todayBy.model, parts2.model.id, v);
+      } else {
+        const ds = usualStarts.get(dayKey(t, zone));
+        if (ds != null && t - ds < sinceMidnight) {
+          bump(usualBy.key, parts2.key.id, v);
+          bump(usualBy.model, parts2.model.id, v);
+        }
+      }
+    }
     const hi = Math.floor((t - p.week) / HOUR2);
     if (hi >= 0 && hi < nh) addAt(hourly, hi, c);
     const di = cardDayIdx.get(dayKey(t, zone));
@@ -404,6 +486,29 @@ function aggregate(calls, options) {
       const w = wall(t, zone);
       addAt(heat, w.wd * 24 + w.h, c);
       recent.push(c);
+      const v = callTokens(c);
+      const di2 = dayIdx.get(keyOfYmd(w));
+      if (di2 != null) {
+        const d = days[di2];
+        d.tokens += v;
+        if (c.cost != null) d.cost += c.cost;
+        if (!c.handedOn) {
+          d.calls += 1;
+          if (c.failed) d.errors += 1;
+        }
+        let m = dayModels.get(di2);
+        if (!m) dayModels.set(di2, m = /* @__PURE__ */ new Map());
+        bump(m, parts2.model.label, v);
+      }
+      if (!c.handedOn) {
+        if (c.cost != null && c.cost > 0) keepTop(topCost, c, c.cost);
+        if (v > 0) keepTop(topTokens, c, v);
+        const turned = (w.h * 60 + w.min - NIGHT_TURN + 1440) % 1440;
+        if (!latest || turned > latest.v) latest = { c, v: turned };
+        if (!earliest || turned < earliest.v) earliest = { c, v: turned };
+        if (w.h < 5) night += 1;
+        if (w.wd === 0 || w.wd === 6) weekend += 1;
+      }
     } else if (inPrev && prevTotal) {
       const i = prevIndex(t);
       if (i >= 0) addAt(prevTotal, i, c);
@@ -411,9 +516,28 @@ function aggregate(calls, options) {
   }
   recent.sort((a, b) => b.t.getTime() - a.t.getTime());
   recent.length = Math.min(recent.length, RECENT);
+  for (const [i, m] of dayModels) {
+    let best = "";
+    let bv = 0;
+    for (const [k, v] of m) if (v > bv) [best, bv] = [k, v];
+    days[i].top = best;
+  }
+  for (const d of days) d.cost = Math.round(d.cost * 1e6) / 1e6;
+  const highlights = {
+    topCost: topCost.map((x) => recentOf(x.c)),
+    topTokens: topTokens.map((x) => recentOf(x.c)),
+    latest: latest ? recentOf(latest.c) : null,
+    earliest: earliest ? recentOf(earliest.c) : null,
+    night,
+    weekend,
+    activeDays: days.filter((d) => d.calls > 0).length,
+    streak: longestRun(days.map((d) => d.calls > 0))
+  };
+  const dimensions0 = Object.fromEntries(DIMS.map((d) => [d, finish(maps[d], true)]));
+  const anomalies = findAnomalies(todayBy, usualBy, dimensions0);
   const iso = (t) => new Date(t).toISOString();
   const tidyMap = (m) => Object.fromEntries([...m].map(([k, s]) => [k, tidy(s)]));
-  const dimensions = Object.fromEntries(DIMS.map((d) => [d, finish(maps[d], true)]));
+  const dimensions = dimensions0;
   let nowIndex = nb;
   if (now < r.end) {
     const i = cut.index(now);
@@ -452,25 +576,178 @@ function aggregate(calls, options) {
       prevTotal: prevTotal ? tidy(prevTotal) : null,
       by: Object.fromEntries(DIMS.map((d) => [d, tidyMap(by[d])])),
       heat: tidy(heat),
-      recent: recent.map(
-        (c) => ({
-          t: c.t.toISOString(),
-          key: keyOf(c, "key").id,
-          keyName: keyOf(c, "key").label,
-          model: keyOf(c, "model").id,
-          upstreamName: keyOf(c, "upstream").label,
-          agent: c.agent,
-          input: c.input,
-          output: c.output,
-          cacheRead: c.cacheRead,
-          cacheWrite: c.cacheWrite,
-          cost: c.cost,
-          failed: c.failed,
-          handedOn: c.handedOn
-        })
-      )
+      recent: recent.map(recentOf),
+      daily: days,
+      highlights
     },
+    anomalies,
+    ...filter ? { filter } : {},
     firstDay
+  };
+}
+var ANOMALY_RATIO = 3;
+var ANOMALY_MIN = 1e5;
+function findAnomalies(today, usual, dims) {
+  const out = [];
+  const all = [...today.key.values()].reduce((a, b) => a + b, 0);
+  for (const dim of ["key", "model"]) {
+    for (const [id, v] of today[dim]) {
+      const mean = (usual[dim].get(id) ?? 0) / 7;
+      if (v < ANOMALY_MIN || v < all / 20 || v < mean * ANOMALY_RATIO) continue;
+      const row = dims[dim].find((r) => r.id === id);
+      out.push({ dim, id, label: row?.label ?? id, sub: row?.sub ?? "", kind: row?.kind ?? (dim === "key" ? "key" : "model"), today: v, usual: Math.round(mean), score: mean ? v / mean : Infinity });
+    }
+  }
+  return out.sort((a, b) => b.score - a.score || b.today - a.today).slice(0, 4).map(({ score: _s, ...a }) => a);
+}
+
+// src/fun.ts
+var MINUTE = 6e4;
+var WEEKS = 53;
+var tokensOf = (c) => c.input + c.output + c.cacheRead + c.cacheWrite;
+function yearStart(now, zone) {
+  const t = ymdOf(now, zone);
+  const wd = (wall(now, zone).wd + 6) % 7;
+  return startOf(addDays(t, -wd - (WEEKS - 1) * 7), zone);
+}
+function year(calls, now, zone) {
+  const start = yearStart(now, zone);
+  const today = keyOfYmd(ymdOf(now, zone));
+  const days = [];
+  for (let d = ymdOf(start, zone); ; d = addDays(d, 1)) {
+    const k = keyOfYmd(d);
+    if (k > today) break;
+    days.push(k);
+  }
+  const idx = new Map(days.map((k, i) => [k, i]));
+  const z = () => new Array(days.length).fill(0);
+  const total = { calls: z(), errors: z(), input: z(), output: z(), cacheRead: z(), cacheWrite: z(), cost: z() };
+  const s = {
+    tokens: 0,
+    calls: 0,
+    cost: 0,
+    errors: 0,
+    input: 0,
+    cacheRead: 0,
+    cacheWrite: 0,
+    activeDays: 0,
+    streak: 0,
+    current: 0,
+    busiest: null,
+    night: 0,
+    early: 0,
+    weekendDays: 0,
+    maxCall: 0,
+    models: 0,
+    keys: 0,
+    maxDayCalls: 0,
+    maxDayCost: 0,
+    cleanDay: false
+  };
+  const models = /* @__PURE__ */ new Set();
+  const keys = /* @__PURE__ */ new Set();
+  for (const c of calls) {
+    const t = c.t.getTime();
+    if (t < start || t > now) continue;
+    const w = wall(t, zone);
+    const i = idx.get(keyOfYmd(w));
+    if (i == null) continue;
+    const v = tokensOf(c);
+    total.input[i] += c.input;
+    total.output[i] += c.output;
+    total.cacheRead[i] += c.cacheRead;
+    total.cacheWrite[i] += c.cacheWrite;
+    if (c.cost != null) total.cost[i] += c.cost;
+    if (!c.handedOn) {
+      total.calls[i] += 1;
+      if (c.failed) total.errors[i] += 1;
+      if (w.h < 5) s.night += 1;
+      else if (w.h < 7) s.early += 1;
+    }
+    if (v > s.maxCall) s.maxCall = v;
+    models.add(keyOf(c, "model").id);
+    const k = keyOf(c, "key").id;
+    if (k !== NO_KEY) keys.add(k);
+  }
+  const active = [];
+  days.forEach((day, i) => {
+    const v = total.input[i] + total.output[i] + total.cacheRead[i] + total.cacheWrite[i];
+    const n = total.calls[i];
+    total.cost[i] = Math.round(total.cost[i] * 1e6) / 1e6;
+    active.push(n > 0);
+    s.tokens += v;
+    s.calls += n;
+    s.cost += total.cost[i];
+    s.errors += total.errors[i];
+    s.input += total.input[i];
+    s.cacheRead += total.cacheRead[i];
+    s.cacheWrite += total.cacheWrite[i];
+    if (n > 0) {
+      s.activeDays += 1;
+      const wd = (/* @__PURE__ */ new Date(`${day}T12:00:00Z`)).getUTCDay();
+      if (wd === 0 || wd === 6) s.weekendDays += 1;
+    }
+    if (v > 0 && (!s.busiest || v > s.busiest.tokens)) s.busiest = { day, tokens: v };
+    if (n > s.maxDayCalls) s.maxDayCalls = n;
+    if (total.cost[i] > s.maxDayCost) s.maxDayCost = total.cost[i];
+    if (n >= 50 && total.errors[i] === 0) s.cleanDay = true;
+  });
+  s.cost = Math.round(s.cost * 1e6) / 1e6;
+  s.streak = longestRun(active);
+  let j = active.length - 1;
+  if (j >= 0 && !active[j]) j -= 1;
+  while (j >= 0 && active[j]) {
+    s.current += 1;
+    j -= 1;
+  }
+  s.models = models.size;
+  s.keys = keys.size;
+  return { generatedAt: (/* @__PURE__ */ new Date()).toISOString(), timeZone: zone, days, total, stats: s };
+}
+function liveStart(now, zone) {
+  return Math.min(startOf(ymdOf(now, zone), zone), now - 60 * MINUTE);
+}
+function live(calls, now, zone) {
+  const today = startOf(ymdOf(now, zone), zone);
+  const first = Math.floor(now / MINUTE) * MINUTE - 59 * MINUTE;
+  const tokens = new Array(60).fill(0);
+  const counts = new Array(60).fill(0);
+  const totals = blank();
+  const recent = [];
+  let last5 = 0;
+  for (const c of calls) {
+    const t = c.t.getTime();
+    if (t > now) continue;
+    const v = tokensOf(c);
+    if (t >= today) {
+      if (!c.handedOn) {
+        totals.calls += 1;
+        if (c.failed) totals.errors += 1;
+      }
+      totals.input += c.input;
+      totals.output += c.output;
+      totals.cacheRead += c.cacheRead;
+      totals.cacheWrite += c.cacheWrite;
+      totals.reasoning += c.reasoning;
+      if (c.cost == null) {
+        if (v > 0) totals.unpriced += 1;
+      } else totals.cost += c.cost;
+    }
+    const i = Math.floor((t - first) / MINUTE);
+    if (i >= 0 && i < 60) {
+      tokens[i] += v;
+      if (!c.handedOn) counts[i] += 1;
+    }
+    if (t > now - 5 * MINUTE) last5 += v;
+    if (t >= now - 60 * MINUTE || t >= today) recent.push(c);
+  }
+  recent.sort((a, b) => b.t.getTime() - a.t.getTime());
+  return {
+    now: new Date(now).toISOString(),
+    today: { ...totals, cost: Math.round(totals.cost * 1e6) / 1e6 },
+    minutes: { start: new Date(first).toISOString(), tokens, calls: counts },
+    perMinute: Math.round(last5 / 5),
+    recent: recent.slice(0, 20).map((c) => ({ ...recentOf(c), id: `${c.t.getTime()}|${keyOf(c, "key").id}|${keyOf(c, "model").id}|${tokensOf(c)}` }))
   };
 }
 
@@ -854,11 +1131,12 @@ function totalTokens(t) {
 }
 
 // src/version.ts
-var VERSION = "0.4.0";
+var VERSION = "0.5.0";
 
 // src/server.ts
 var PLUGIN_NAME = "magpie-key-usage";
 var CACHE_MS = 3e4;
+var YEAR_MS = 10 * 6e4;
 function uiDir() {
   const here = dirname(fileURLToPath(import.meta.url));
   for (const p of [join3(here, "ui"), join3(here, "..", "dist", "ui")]) if (existsSync2(join3(p, "index.html"))) return p;
@@ -878,6 +1156,15 @@ var ok = {
   trendCum: (v) => typeof v === "boolean",
   units: (v) => ["auto", "zh", "en"].includes(v)
 };
+function parseFilter(q) {
+  const pick = (n) => {
+    const v = q.get(n);
+    return v && v.length <= 400 ? v : void 0;
+  };
+  const key = pick("key");
+  const model = pick("model");
+  return key || model ? { ...key ? { key } : {}, ...model ? { model } : {} } : void 0;
+}
 function cleanPrefs(raw) {
   const out = {};
   if (!raw || typeof raw !== "object") return out;
@@ -1071,9 +1358,9 @@ async function startServer(options = {}) {
   let boundPort = requestedPort;
   let firstDay;
   const cache = /* @__PURE__ */ new Map();
-  const keyOf2 = (spec) => spec.preset === "custom" ? `custom:${spec.from}:${spec.to}` : spec.preset;
-  async function refresh(spec) {
-    const k = keyOf2(spec);
+  const keyOf2 = (spec, filter) => `${spec.preset === "custom" ? `custom:${spec.from}:${spec.to}` : spec.preset}${filter ? `|${filter.key ?? ""}|${filter.model ?? ""}` : ""}`;
+  async function refresh(spec, filter) {
+    const k = keyOf2(spec, filter);
     const hit = cache.get(k) ?? { at: 0, data: null, pending: null, error: "" };
     if (hit.pending) return hit.pending;
     const pending = (async () => {
@@ -1082,8 +1369,8 @@ async function startServer(options = {}) {
       const now = clock();
       const since = spec.preset === "all" ? "all" : earliestStart(now, display.timeZone, spec, firstDay);
       const got = await load(since);
-      const data2 = aggregate(got.calls, { now, timeZone: display.timeZone, range: spec, firstDay: spec.preset === "all" ? void 0 : firstDay });
-      if (spec.preset === "all" && data2.firstDay) firstDay = data2.firstDay;
+      const data2 = aggregate(got.calls, { now, timeZone: display.timeZone, range: spec, firstDay: spec.preset === "all" ? void 0 : firstDay, filter });
+      if (spec.preset === "all" && data2.firstDay && !filter) firstDay = data2.firstDay;
       return { ...data2, source: got.source, display, version: VERSION };
     })().then((data2) => {
       cache.set(k, { at: Date.now(), data: data2, pending: null, error: "" });
@@ -1098,16 +1385,50 @@ async function startServer(options = {}) {
     if (cache.size > 12) cache.delete(cache.keys().next().value);
     return pending;
   }
-  async function data(spec, fresh) {
-    const hit = cache.get(keyOf2(spec));
+  async function data(spec, fresh, filter) {
+    const hit = cache.get(keyOf2(spec, filter));
     if (!fresh && hit?.data) {
       const stale = Date.now() - hit.at >= CACHE_MS;
-      if (stale) void refresh(spec).catch(() => {
+      if (stale) void refresh(spec, filter).catch(() => {
       });
       return { ...hit.data, stale, refreshError: hit.error };
     }
-    const d = await refresh(spec);
-    return { ...d, stale: false, refreshError: cache.get(keyOf2(spec))?.error || "" };
+    const d = await refresh(spec, filter);
+    return { ...d, stale: false, refreshError: cache.get(keyOf2(spec, filter))?.error || "" };
+  }
+  let yearHit = { at: 0, data: null, pending: null };
+  async function yearData(fresh) {
+    if (yearHit.pending) return yearHit.pending;
+    if (!fresh && yearHit.data && Date.now() - yearHit.at < YEAR_MS) return yearHit.data;
+    const pending = (async () => {
+      const st = await settings();
+      const zone = resolveDisplay(st.raw, options, st.from).timeZone;
+      const now = clock();
+      const got = await load(yearStart(now, zone));
+      return year(got.calls, now, zone);
+    })().then((d) => {
+      yearHit = { at: Date.now(), data: d, pending: null };
+      return d;
+    }).catch((e) => {
+      yearHit = { ...yearHit, pending: null };
+      if (yearHit.data) return yearHit.data;
+      throw e;
+    });
+    yearHit = { ...yearHit, pending };
+    return pending;
+  }
+  let livePending = null;
+  function liveData() {
+    livePending ??= (async () => {
+      const st = await settings();
+      const zone = resolveDisplay(st.raw, options, st.from).timeZone;
+      const now = clock();
+      const got = await load(liveStart(now, zone));
+      return live(got.calls, now, zone);
+    })().finally(() => {
+      livePending = null;
+    });
+    return livePending;
   }
   async function readPrefs() {
     try {
@@ -1173,7 +1494,10 @@ async function startServer(options = {}) {
         const given = req.headers["x-key-usage-token"] || url.searchParams.get("token");
         if (given !== token) return json(res, 401, { error: "missing or invalid token" });
         const spec = parseRange({ range: url.searchParams.get("range"), from: url.searchParams.get("from"), to: url.searchParams.get("to") });
-        if (url.pathname === "/api/usage") return json(res, 200, await data(spec, url.searchParams.get("fresh") === "1"));
+        const fresh = url.searchParams.get("fresh") === "1";
+        if (url.pathname === "/api/usage") return json(res, 200, await data(spec, fresh, parseFilter(url.searchParams)));
+        if (url.pathname === "/api/year") return json(res, 200, await yearData(fresh));
+        if (url.pathname === "/api/live") return json(res, 200, await liveData());
         if (url.pathname === "/api/prefs") {
           if (req.method === "PUT") {
             let body2;
@@ -1263,7 +1587,7 @@ async function startServer(options = {}) {
   if (!server) throw new Error(`port ${requestedPort} is in use by something else; set this plugin's "port" option`);
   const addr = server.address();
   boundPort = typeof addr === "object" && addr ? addr.port : requestedPort;
-  if (!options.load) void refresh({ preset: "30d" }).catch(() => {
+  if (!options.load) void refresh({ preset: "today" }).catch(() => {
   });
   const s = server;
   return { port: boundPort, token, close: () => stop(s) };

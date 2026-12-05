@@ -44,6 +44,24 @@ for (let t = start; t < now; t += 60_000 * 7) {
     );
   }
 }
+// a burst today, for the "far busier than usual" notice
+const midnight = new Date(now).setHours(0, 0, 0, 0);
+for (let t = Math.max(midnight, now - 3 * 3_600_000); t < now; t += 60_000 * 4) {
+  const input = Math.round(2000 + rnd() * 6000);
+  const cacheRead = Math.round(150_000 + rnd() * 250_000);
+  calls.push(call({ t: new Date(t), agent: "claude-code", provider: "anthropic", model: "claude-opus-5", callerKeyId: "gk_d4", callerKeyName: "数据组", account: "team@example.com", input, output: Math.round(800 + rnd() * 3000), cacheRead, cost: (input * 15 + cacheRead * 1.5) / 1e6 }));
+}
+// and a new call every few seconds, for the live view
+const tick = () => {
+  const [kid, kname] = keys[Math.floor(rnd() * 4)];
+  const [prov, m, price] = models[Math.floor(rnd() * models.length)];
+  const input = Math.round(300 + rnd() * 4000);
+  const output = Math.round(150 + rnd() * 2500);
+  const cacheRead = Math.round(20_000 + rnd() * 140_000);
+  calls.push(call({ t: new Date(), agent: "claude-code", provider: prov, model: m, callerKeyId: kid, callerKeyName: kname, input, output, cacheRead, cost: (input * price + cacheRead * price * 0.1 + output * price * 5) / 1e6 }));
+  setTimeout(tick, 2000 + rnd() * 5000);
+};
+tick();
 const port = Number(process.argv[2] || 3518);
 const lang = process.argv[3] || "zh";
 const units = process.argv[4] === "zh";

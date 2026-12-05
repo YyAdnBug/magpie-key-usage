@@ -4,19 +4,20 @@
 import { compact, full, money, pct, type Fmt } from "@shared/format";
 import type { Words } from "@/lib/i18n";
 import type { Printout } from "./data";
+import { drawAward, drawCalendar, drawHealth, drawPass } from "./more";
 
-export type Kind = "receipt" | "bill" | "card";
+export type Kind = "receipt" | "bill" | "card" | "pass" | "health" | "award" | "calendar";
 
-const SCALE = 2;
-const SANS = `-apple-system, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", system-ui, sans-serif`;
-const MONO = `ui-monospace, "SF Mono", Menlo, "PingFang SC", monospace`;
+export const SCALE = 2;
+export const SANS = `-apple-system, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", system-ui, sans-serif`;
+export const MONO = `ui-monospace, "SF Mono", Menlo, "PingFang SC", monospace`;
 
-interface Pen {
+export interface Pen {
   ctx: CanvasRenderingContext2D;
   W: number;
 }
 
-function canvas(W: number, H: number): { c: HTMLCanvasElement; ctx: CanvasRenderingContext2D } {
+export function canvas(W: number, H: number): { c: HTMLCanvasElement; ctx: CanvasRenderingContext2D } {
   const c = document.createElement("canvas");
   c.width = W * SCALE;
   c.height = H * SCALE;
@@ -26,12 +27,12 @@ function canvas(W: number, H: number): { c: HTMLCanvasElement; ctx: CanvasRender
   return { c, ctx };
 }
 
-function font(ctx: CanvasRenderingContext2D, size: number, opts: { mono?: boolean; weight?: number } = {}) {
-  ctx.font = `${opts.weight ?? 400} ${size}px ${opts.mono ? MONO : SANS}`;
+export function font(ctx: CanvasRenderingContext2D, size: number, opts: { mono?: boolean; weight?: number; family?: string } = {}) {
+  ctx.font = `${opts.weight ?? 400} ${size}px ${opts.family ?? (opts.mono ? MONO : SANS)}`;
 }
 
 // Cut a string to fit `max` px, with an ellipsis.
-function fit(ctx: CanvasRenderingContext2D, s: string, max: number): string {
+export function fit(ctx: CanvasRenderingContext2D, s: string, max: number): string {
   if (ctx.measureText(s).width <= max) return s;
   let lo = 0;
   let hi = s.length;
@@ -44,7 +45,7 @@ function fit(ctx: CanvasRenderingContext2D, s: string, max: number): string {
 }
 
 // Draw twice: once to measure the height, once for real.
-function twice(W: number, paint: (p: Pen, measuring: boolean) => number): HTMLCanvasElement {
+export function twice(W: number, paint: (p: Pen, measuring: boolean) => number): HTMLCanvasElement {
   const probe = canvas(W, 10);
   const H = Math.ceil(paint({ ctx: probe.ctx, W }, true));
   const { c, ctx } = canvas(W, H);
@@ -54,7 +55,7 @@ function twice(W: number, paint: (p: Pen, measuring: boolean) => number): HTMLCa
 
 // ---- the receipt -------------------------------------------------------------
 
-function barcode(ctx: CanvasRenderingContext2D, x: number, y: number, w: number, h: number, seed: string) {
+export function barcode(ctx: CanvasRenderingContext2D, x: number, y: number, w: number, h: number, seed: string) {
   let s = 0;
   for (const ch of seed) s = (s * 31 + ch.charCodeAt(0)) >>> 0;
   const rnd = () => ((s = (Math.imul(s, 1103515245) + 12345) >>> 0) / 2 ** 32);
@@ -139,6 +140,7 @@ export function drawReceipt(d: Printout, f: Fmt, w: Words): HTMLCanvasElement {
     y += 8;
     center(w.receiptTitle, 21, { weight: 800 });
     center(d.title, 12, { color: FADED });
+    if (d.only) center(`${w.printFilter} ${d.only}`, 11, { color: FADED });
     y += 2;
     row(`${w.receiptNo} ${d.number}`, d.issued, { size: 10.5, color: FADED });
     row(`${w.receiptCashier}: magpie-key-usage`, d.zone, { size: 10.5, color: FADED });
@@ -250,7 +252,7 @@ export function drawBill(d: Printout, f: Fmt, w: Words, accent: string): HTMLCan
 
     // the facts, in two columns
     const facts: [string, string][] = [
-      [w.billTo, "Magpie gateway"],
+      [w.billTo, d.only || "Magpie gateway"],
       [w.billPeriod, `${d.period}${paren(d.title)}`],
       [w.billIssued, `${d.issued} · ${d.zone}`],
       [w.m_total, `${full(d.tokens)} Token`],
@@ -393,7 +395,7 @@ export function drawCard(d: Printout, f: Fmt, w: Words, dark: boolean): HTMLCanv
 
   text(w.cardTag.toUpperCase(), L, 70, 13, { weight: 700, color: MUTED });
   text(d.title, L, 104, 30, { weight: 800 });
-  text(d.period, L, 130, 13, { color: MUTED, mono: true });
+  text(d.only ? `${d.period} · ${d.only}` : d.period, L, 130, 13, { color: MUTED, mono: true, max: R - L });
 
   // the big number
   text(compact(d.tokens, f), L, 224, 80, { weight: 900 });
@@ -483,7 +485,13 @@ export function drawCard(d: Printout, f: Fmt, w: Words, dark: boolean): HTMLCanv
 }
 
 export function draw(kind: Kind, d: Printout, f: Fmt, w: Words, opts: { accent: string; dark: boolean }): HTMLCanvasElement {
-  if (kind === "receipt") return drawReceipt(d, f, w);
-  if (kind === "bill") return drawBill(d, f, w, opts.accent);
-  return drawCard(d, f, w, opts.dark);
+  switch (kind) {
+    case "receipt": return drawReceipt(d, f, w);
+    case "bill": return drawBill(d, f, w, opts.accent);
+    case "card": return drawCard(d, f, w, opts.dark);
+    case "pass": return drawPass(d, f, w, opts.accent);
+    case "health": return drawHealth(d, f, w, opts.accent);
+    case "award": return drawAward(d, f, w);
+    case "calendar": return drawCalendar(d, f, w, opts.accent);
+  }
 }

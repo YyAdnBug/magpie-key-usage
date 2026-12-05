@@ -13,7 +13,7 @@ import { rangeSpan } from "@/lib/model";
 import { cn } from "@/lib/utils";
 import type { RangePreset } from "@shared/types";
 
-const QUICK: RangePreset[] = ["today", "7d", "30d", "90d", "all"];
+const QUICK: RangePreset[] = ["today", "7d", "14d", "30d", "90d", "all"];
 const MORE: RangePreset[] = ["yesterday", "month", "lastMonth"];
 
 // "2026-12-04" ⇄ a local Date at its midnight (the calendar's own days)
@@ -25,7 +25,7 @@ const toKey = (d: Date) => `${d.getFullYear()}-${String(d.getMonth() + 1).padSta
 
 export function RangePicker() {
   const { u, w, prefs, setPrefs } = useCtx();
-  const preset = prefs.range ?? "30d";
+  const preset = prefs.range ?? "today";
   const [open, setOpen] = useState(false);
   const [sel, setSel] = useState<DateRange | undefined>();
   const today = toDate(u.startDays.today);

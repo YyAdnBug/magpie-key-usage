@@ -11,12 +11,17 @@
 //   account and agent, each with a second level below it, so the table can
 //   show today, 7 days, this month and the picked range side by side.
 //
+// Alongside: the range's days, its notable calls (the dearest, the biggest,
+// the latest at night) and habits, and the keys and models far busier today
+// than by this time on a usual day. A filter narrows it all to one key
+// and/or one model, for the printouts.
+//
 // Accounting follows Magpie's: a try handed on to another account is no call
 // of its own (its tokens still count), and an error is a call the agent got
 // an error for.
 
 import { cutRange, resolveRange } from "./range";
-import type { Dim, RangeSpec, RecentCall, Row, Series, Totals, Usage, Win, WinKey, Windows } from "./shared/types";
+import type { Anomaly, DayStat, Dim, Filter, Highlights, RangeSpec, RecentCall, Row, Series, Totals, Usage, Win, WinKey, Windows } from "./shared/types";
 import { DIMS, WINDOWS } from "./shared/types";
 import { addDays, dayKey, keyOfYmd, startOf, wall, ymdOf } from "./shared/zone";
 import type { Call } from "./source";
@@ -24,6 +29,9 @@ import type { Call } from "./source";
 export const NO_KEY = "none";
 const HOUR = 3_600_000;
 const RECENT = 120;
+const TOP = 10;
+// a day turns at 05:00 for "the latest at night"
+const NIGHT_TURN = 5 * 60;
 const KEYS: WinKey[] = [...WINDOWS, "range"];
 
 const CHILD: Record<Dim, Dim> = { key: "model", model: "key", upstream: "model", agent: "model" };
@@ -198,14 +206,65 @@ export interface AggregateOptions {
   timeZone: string;
   range?: RangeSpec;
   firstDay?: string; // the ledger's first day, for "all"
+  filter?: Filter;
 }
 
-export function aggregate(calls: Call[], options: AggregateOptions): Omit<Usage, "source" | "display" | "version"> {
+export function recentOf(c: Call): RecentCall {
+  const k = keyOf(c, "key");
+  return {
+    t: c.t.toISOString(),
+    key: k.id,
+    keyName: k.label,
+    model: keyOf(c, "model").id,
+    upstreamName: keyOf(c, "upstream").label,
+    agent: c.agent,
+    input: c.input,
+    output: c.output,
+    cacheRead: c.cacheRead,
+    cacheWrite: c.cacheWrite,
+    cost: c.cost,
+    failed: c.failed,
+    handedOn: c.handedOn,
+  };
+}
+
+export function matches(c: Call, f: Filter | undefined): boolean {
+  if (!f) return true;
+  if (f.key && keyOf(c, "key").id !== f.key) return false;
+  if (f.model && keyOf(c, "model").id !== f.model) return false;
+  return true;
+}
+
+const callTokens = (c: Call) => c.input + c.output + c.cacheRead + c.cacheWrite;
+
+// Keep the `n` with the highest score, highest first.
+function keepTop(list: { c: Call; v: number }[], c: Call, v: number, n = TOP): void {
+  if (list.length >= n && v <= list[list.length - 1].v) return;
+  let i = list.length;
+  while (i > 0 && list[i - 1].v < v) i -= 1;
+  list.splice(i, 0, { c, v });
+  if (list.length > n) list.pop();
+}
+
+// The longest run of truthy days.
+export function longestRun(active: boolean[]): number {
+  let best = 0;
+  let run = 0;
+  for (const a of active) {
+    run = a ? run + 1 : 0;
+    if (run > best) best = run;
+  }
+  return best;
+}
+
+export function aggregate(all: Call[], options: AggregateOptions): Omit<Usage, "source" | "display" | "version"> {
   const zone = options.timeZone;
   const now = options.now ?? Date.now();
   const p = periods(now, zone);
-  const firstDay = options.firstDay ?? (calls.length ? dayKey(Math.min(...calls.map((c) => c.t.getTime())), zone) : undefined);
-  const r = resolveRange(options.range ?? { preset: "30d" }, now, zone, firstDay);
+  const firstDay = options.firstDay ?? (all.length ? dayKey(all.reduce((m, c) => Math.min(m, c.t.getTime()), Infinity), zone) : undefined);
+  const filter = options.filter?.key || options.filter?.model ? options.filter : undefined;
+  const calls = filter ? all.filter((c) => matches(c, filter)) : all;
+  const r = resolveRange(options.range ?? { preset: "today" }, now, zone, firstDay);
   const cut = cutRange(r, zone);
   const nb = cut.buckets.length;
 
@@ -234,6 +293,31 @@ export function aggregate(calls: Call[], options: AggregateOptions): Omit<Usage,
   const heat = blankSeries(7 * 24);
   const recent: Call[] = [];
   let counted = 0;
+
+  // the range's days, and what stood out in it
+  const dayList: string[] = [];
+  for (let i = 0; i < Math.min(r.days, 1200); i += 1) dayList.push(keyOfYmd(addDays(r.fromYmd, i)));
+  const dayIdx = new Map(dayList.map((k, i) => [k, i]));
+  const days: DayStat[] = dayList.map((day) => ({ day, tokens: 0, calls: 0, cost: 0, errors: 0, top: "" }));
+  const dayModels = new Map<number, Map<string, number>>();
+  const topCost: { c: Call; v: number }[] = [];
+  const topTokens: { c: Call; v: number }[] = [];
+  let latest: { c: Call; v: number } | null = null;
+  let earliest: { c: Call; v: number } | null = null;
+  let night = 0;
+  let weekend = 0;
+
+  // today against the 7 days before, each up to this time of day
+  const sinceMidnight = now - p.today;
+  const usualStarts = new Map<string, number>();
+  for (let k = 1; k <= 7; k += 1) {
+    const d = addDays(p.todayYmd, -k);
+    usualStarts.set(keyOfYmd(d), startOf(d, zone));
+  }
+  const firstUsual = startOf(addDays(p.todayYmd, -7), zone);
+  const todayBy = { key: new Map<string, number>(), model: new Map<string, number>() };
+  const usualBy = { key: new Map<string, number>(), model: new Map<string, number>() };
+  const bump = (m: Map<string, number>, id: string, v: number) => m.set(id, (m.get(id) ?? 0) + v);
 
   // a call before the range lands on the point it is as far into the span
   // before as that point is into the range
@@ -270,6 +354,20 @@ export function aggregate(calls: Call[], options: AggregateOptions): Omit<Usage,
       }
     }
 
+    if (t >= firstUsual) {
+      const v = callTokens(c);
+      if (t >= p.today) {
+        bump(todayBy.key, parts.key.id, v);
+        bump(todayBy.model, parts.model.id, v);
+      } else {
+        const ds = usualStarts.get(dayKey(t, zone));
+        if (ds != null && t - ds < sinceMidnight) {
+          bump(usualBy.key, parts.key.id, v);
+          bump(usualBy.model, parts.model.id, v);
+        }
+      }
+    }
+
     const hi = Math.floor((t - p.week) / HOUR);
     if (hi >= 0 && hi < nh) addAt(hourly, hi, c);
     const di = cardDayIdx.get(dayKey(t, zone));
@@ -285,6 +383,31 @@ export function aggregate(calls: Call[], options: AggregateOptions): Omit<Usage,
       const w = wall(t, zone);
       addAt(heat, w.wd * 24 + w.h, c);
       recent.push(c);
+
+      const v = callTokens(c);
+      const di = dayIdx.get(keyOfYmd(w));
+      if (di != null) {
+        const d = days[di];
+        d.tokens += v;
+        if (c.cost != null) d.cost += c.cost;
+        if (!c.handedOn) {
+          d.calls += 1;
+          if (c.failed) d.errors += 1;
+        }
+        let m = dayModels.get(di);
+        if (!m) dayModels.set(di, (m = new Map()));
+        bump(m, parts.model.label, v);
+      }
+      if (!c.handedOn) {
+        if (c.cost != null && c.cost > 0) keepTop(topCost, c, c.cost);
+        if (v > 0) keepTop(topTokens, c, v);
+        // minutes after the day turns at 05:00: 04:59 is the latest
+        const turned = (w.h * 60 + w.min - NIGHT_TURN + 1440) % 1440;
+        if (!latest || turned > latest.v) latest = { c, v: turned };
+        if (!earliest || turned < earliest.v) earliest = { c, v: turned };
+        if (w.h < 5) night += 1;
+        if (w.wd === 0 || w.wd === 6) weekend += 1;
+      }
     } else if (inPrev && prevTotal) {
       const i = prevIndex(t);
       if (i >= 0) addAt(prevTotal, i, c);
@@ -294,9 +417,29 @@ export function aggregate(calls: Call[], options: AggregateOptions): Omit<Usage,
   recent.sort((a, b) => b.t.getTime() - a.t.getTime());
   recent.length = Math.min(recent.length, RECENT);
 
+  for (const [i, m] of dayModels) {
+    let best = "";
+    let bv = 0;
+    for (const [k, v] of m) if (v > bv) [best, bv] = [k, v];
+    days[i].top = best;
+  }
+  for (const d of days) d.cost = Math.round(d.cost * 1e6) / 1e6;
+  const highlights: Highlights = {
+    topCost: topCost.map((x) => recentOf(x.c)),
+    topTokens: topTokens.map((x) => recentOf(x.c)),
+    latest: latest ? recentOf((latest as { c: Call }).c) : null,
+    earliest: earliest ? recentOf((earliest as { c: Call }).c) : null,
+    night,
+    weekend,
+    activeDays: days.filter((d) => d.calls > 0).length,
+    streak: longestRun(days.map((d) => d.calls > 0)),
+  };
+
+  const dimensions0 = Object.fromEntries(DIMS.map((d) => [d, finish(maps[d], true)])) as Record<Dim, Row[]>;
+  const anomalies = findAnomalies(todayBy, usualBy, dimensions0);
   const iso = (t: number) => new Date(t).toISOString();
   const tidyMap = (m: Map<string, Series>) => Object.fromEntries([...m].map(([k, s]) => [k, tidy(s)]));
-  const dimensions = Object.fromEntries(DIMS.map((d) => [d, finish(maps[d], true)])) as Record<Dim, Row[]>;
+  const dimensions = dimensions0;
   // where now falls among the range's points
   let nowIndex = nb;
   if (now < r.end) {
@@ -337,24 +480,38 @@ export function aggregate(calls: Call[], options: AggregateOptions): Omit<Usage,
       prevTotal: prevTotal ? tidy(prevTotal) : null,
       by: Object.fromEntries(DIMS.map((d) => [d, tidyMap(by[d])])) as Record<Dim, Record<string, Series>>,
       heat: tidy(heat),
-      recent: recent.map(
-        (c): RecentCall => ({
-          t: c.t.toISOString(),
-          key: keyOf(c, "key").id,
-          keyName: keyOf(c, "key").label,
-          model: keyOf(c, "model").id,
-          upstreamName: keyOf(c, "upstream").label,
-          agent: c.agent,
-          input: c.input,
-          output: c.output,
-          cacheRead: c.cacheRead,
-          cacheWrite: c.cacheWrite,
-          cost: c.cost,
-          failed: c.failed,
-          handedOn: c.handedOn,
-        }),
-      ),
+      recent: recent.map(recentOf),
+      daily: days,
+      highlights,
     },
+    anomalies,
+    ...(filter ? { filter } : {}),
     firstDay,
   };
+}
+
+// Far busier today than by this time on a usual day: three times or more,
+// and enough to matter (100K tokens, a twentieth of today's).
+const ANOMALY_RATIO = 3;
+const ANOMALY_MIN = 100_000;
+
+function findAnomalies(
+  today: Record<"key" | "model", Map<string, number>>,
+  usual: Record<"key" | "model", Map<string, number>>,
+  dims: Record<Dim, Row[]>,
+): Anomaly[] {
+  const out: (Anomaly & { score: number })[] = [];
+  const all = [...today.key.values()].reduce((a, b) => a + b, 0);
+  for (const dim of ["key", "model"] as const) {
+    for (const [id, v] of today[dim]) {
+      const mean = (usual[dim].get(id) ?? 0) / 7;
+      if (v < ANOMALY_MIN || v < all / 20 || v < mean * ANOMALY_RATIO) continue;
+      const row = dims[dim].find((r) => r.id === id);
+      out.push({ dim, id, label: row?.label ?? id, sub: row?.sub ?? "", kind: row?.kind ?? (dim === "key" ? "key" : "model"), today: v, usual: Math.round(mean), score: mean ? v / mean : Infinity });
+    }
+  }
+  return out
+    .sort((a, b) => b.score - a.score || b.today - a.today)
+    .slice(0, 4)
+    .map(({ score: _s, ...a }) => a);
 }

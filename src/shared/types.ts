@@ -24,12 +24,18 @@ export const PARTS = ["input", "output", "cacheRead", "cacheWrite"] as const;
 export type Part = (typeof PARTS)[number];
 
 // The ranges the reader can pick; "custom" takes two calendar days.
-export const RANGE_PRESETS = ["today", "yesterday", "7d", "30d", "90d", "month", "lastMonth", "all", "custom"] as const;
+export const RANGE_PRESETS = ["today", "yesterday", "7d", "14d", "30d", "90d", "month", "lastMonth", "all", "custom"] as const;
 export type RangePreset = (typeof RANGE_PRESETS)[number];
 export interface RangeSpec {
   preset: RangePreset;
   from?: string; // YYYY-MM-DD, custom only
   to?: string;
+}
+
+// Narrows every number to one gateway key and/or one model (the printouts).
+export interface Filter {
+  key?: string; // a key row's id ("none" for calls without one)
+  model?: string; // a model row's id ("provider/model")
 }
 
 export interface Totals {
@@ -84,6 +90,85 @@ export interface RecentCall {
   handedOn: boolean;
 }
 
+// One calendar day of the picked range.
+export interface DayStat {
+  day: string; // YYYY-MM-DD
+  tokens: number; // every token
+  calls: number;
+  cost: number;
+  errors: number;
+  top: string; // the model with the most tokens that day, "" for none
+}
+
+// The picked range's notable calls and habits.
+export interface Highlights {
+  topCost: RecentCall[]; // the 10 dearest calls
+  topTokens: RecentCall[]; // the 10 with the most tokens
+  latest: RecentCall | null; // the latest at night (a day turns at 05:00)
+  earliest: RecentCall | null; // the earliest in the morning, from 05:00
+  night: number; // calls from 00:00 to 04:59
+  weekend: number; // calls on Saturdays and Sundays
+  activeDays: number;
+  streak: number; // the longest run of days with calls
+}
+
+// A key or model far busier today than it is by this time on a usual day
+// (the 7 days before, each up to the same time of day).
+export interface Anomaly {
+  dim: "key" | "model";
+  id: string;
+  label: string;
+  sub: string;
+  kind: Row["kind"];
+  today: number; // tokens today so far
+  usual: number; // tokens by this time, the 7 days' mean
+}
+
+// A year of days for the calendar and the badges, from the Monday 52 weeks
+// before this week's.
+export interface YearStats {
+  tokens: number;
+  calls: number;
+  cost: number;
+  errors: number;
+  input: number;
+  cacheRead: number;
+  cacheWrite: number;
+  activeDays: number;
+  streak: number; // the longest run of days with calls
+  current: number; // the run that ends today (or yesterday, today not begun)
+  busiest: { day: string; tokens: number } | null;
+  night: number; // calls from 00:00 to 04:59
+  early: number; // calls from 05:00 to 06:59
+  weekendDays: number; // Saturdays and Sundays with calls
+  maxCall: number; // the most tokens in one call
+  models: number;
+  keys: number; // gateway keys, without the no-key row
+  maxDayCalls: number;
+  maxDayCost: number;
+  cleanDay: boolean; // a day of 50 calls or more without an error
+}
+
+export interface YearInfo {
+  generatedAt: string;
+  timeZone: string;
+  days: string[]; // from a Monday to today
+  total: Series;
+  stats: YearStats;
+}
+
+// Today as it happens, for the live view.
+export interface LiveCall extends RecentCall {
+  id: string;
+}
+export interface LiveInfo {
+  now: string;
+  today: Totals;
+  minutes: { start: string; tokens: number[]; calls: number[] }; // the last 60
+  perMinute: number; // tokens a minute over the last 5 minutes
+  recent: LiveCall[]; // the newest 20
+}
+
 // How Magpie itself is set to show numbers (Settings › General).
 export interface Display {
   lang: string; // "zh", "en", "zh-TW", "ja", "de"
@@ -119,6 +204,8 @@ export interface RangeInfo {
   by: Record<Dim, Record<string, Series>>;
   heat: Series; // weekday (0 = Sunday) × hour
   recent: RecentCall[];
+  daily: DayStat[];
+  highlights: Highlights;
 }
 
 export interface Usage {
@@ -139,6 +226,8 @@ export interface Usage {
     daily: { days: string[]; total: Series };
   };
   range: RangeInfo;
+  anomalies: Anomaly[];
+  filter?: Filter;
   firstDay?: string; // the ledger's first day, once known
   source: { kind: "cli" | "ledger"; detail: string; fallback?: string[] };
   display: Display;

@@ -15,10 +15,11 @@ import { homedir } from "node:os";
 import { dirname, extname, join, normalize, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { aggregate, earliestStart } from "./aggregate";
+import { live, liveStart, year, yearStart } from "./fun";
 import { parseRange } from "./range";
 import { csvCell } from "./csv";
 import { readMagpieSettings, resolveDisplay, type DisplayOptions } from "./settings";
-import type { Dim, Prefs, RangeSpec, Usage } from "./shared/types";
+import type { Dim, Filter, LiveInfo, Prefs, RangeSpec, Usage, YearInfo } from "./shared/types";
 import { DIMS, RANGE_PRESETS, WINDOWS } from "./shared/types";
 import { totalTokens } from "./shared/metrics";
 import { loadCalls, type Call, type SourceInfo } from "./source";
@@ -26,6 +27,7 @@ import { VERSION } from "./version";
 
 export const PLUGIN_NAME = "magpie-key-usage";
 const CACHE_MS = 30_000;
+const YEAR_MS = 10 * 60_000;
 
 // dist/plugin.js sits beside dist/ui; while testing from src/, ../dist/ui.
 function uiDir(): string {
@@ -63,6 +65,17 @@ const ok = {
   trendCum: (v: unknown) => typeof v === "boolean",
   units: (v: unknown) => ["auto", "zh", "en"].includes(v as string),
 };
+
+// ?key=…&model=…: one gateway key and/or one model, ids as the rows have them.
+export function parseFilter(q: URLSearchParams): Filter | undefined {
+  const pick = (n: string) => {
+    const v = q.get(n);
+    return v && v.length <= 400 ? v : undefined;
+  };
+  const key = pick("key");
+  const model = pick("model");
+  return key || model ? { ...(key ? { key } : {}), ...(model ? { model } : {}) } : undefined;
+}
 
 export function cleanPrefs(raw: unknown): Prefs {
   const out: Record<string, unknown> = {};
@@ -295,10 +308,11 @@ export async function startServer(options: ServerOptions = {}): Promise<Started>
   // each range's answer is aggregated from them and cached apart.
   let firstDay: string | undefined;
   const cache = new Map<string, { at: number; data: Usage | null; pending: Promise<Usage> | null; error: string }>();
-  const keyOf = (spec: RangeSpec) => (spec.preset === "custom" ? `custom:${spec.from}:${spec.to}` : spec.preset);
+  const keyOf = (spec: RangeSpec, filter?: Filter) =>
+    `${spec.preset === "custom" ? `custom:${spec.from}:${spec.to}` : spec.preset}${filter ? `|${filter.key ?? ""}|${filter.model ?? ""}` : ""}`;
 
-  async function refresh(spec: RangeSpec): Promise<Usage> {
-    const k = keyOf(spec);
+  async function refresh(spec: RangeSpec, filter?: Filter): Promise<Usage> {
+    const k = keyOf(spec, filter);
     const hit = cache.get(k) ?? { at: 0, data: null, pending: null, error: "" };
     if (hit.pending) return hit.pending;
     const pending = (async () => {
@@ -308,8 +322,8 @@ export async function startServer(options: ServerOptions = {}): Promise<Started>
       const since = spec.preset === "all" ? ("all" as const) : earliestStart(now, display.timeZone, spec, firstDay);
       const got = await load(since);
       // "all" reads every call, so it learns the ledger's first day itself
-      const data = aggregate(got.calls, { now, timeZone: display.timeZone, range: spec, firstDay: spec.preset === "all" ? undefined : firstDay });
-      if (spec.preset === "all" && data.firstDay) firstDay = data.firstDay;
+      const data = aggregate(got.calls, { now, timeZone: display.timeZone, range: spec, firstDay: spec.preset === "all" ? undefined : firstDay, filter });
+      if (spec.preset === "all" && data.firstDay && !filter) firstDay = data.firstDay;
       return { ...data, source: got.source, display, version: VERSION } as Usage;
     })()
       .then((data) => {
@@ -328,15 +342,55 @@ export async function startServer(options: ServerOptions = {}): Promise<Started>
     return pending;
   }
 
-  async function data(spec: RangeSpec, fresh: boolean): Promise<Usage> {
-    const hit = cache.get(keyOf(spec));
+  async function data(spec: RangeSpec, fresh: boolean, filter?: Filter): Promise<Usage> {
+    const hit = cache.get(keyOf(spec, filter));
     if (!fresh && hit?.data) {
       const stale = Date.now() - hit.at >= CACHE_MS;
-      if (stale) void refresh(spec).catch(() => {});
+      if (stale) void refresh(spec, filter).catch(() => {});
       return { ...hit.data, stale, refreshError: hit.error };
     }
-    const d = await refresh(spec);
-    return { ...d, stale: false, refreshError: cache.get(keyOf(spec))?.error || "" };
+    const d = await refresh(spec, filter);
+    return { ...d, stale: false, refreshError: cache.get(keyOf(spec, filter))?.error || "" };
+  }
+
+  // A year of days, read again every 10 minutes at most.
+  let yearHit: { at: number; data: YearInfo | null; pending: Promise<YearInfo> | null } = { at: 0, data: null, pending: null };
+  async function yearData(fresh: boolean): Promise<YearInfo> {
+    if (yearHit.pending) return yearHit.pending;
+    if (!fresh && yearHit.data && Date.now() - yearHit.at < YEAR_MS) return yearHit.data;
+    const pending = (async () => {
+      const st = await settings();
+      const zone = resolveDisplay(st.raw as never, options, st.from).timeZone;
+      const now = clock();
+      const got = await load(yearStart(now, zone));
+      return year(got.calls, now, zone);
+    })()
+      .then((d) => {
+        yearHit = { at: Date.now(), data: d, pending: null };
+        return d;
+      })
+      .catch((e) => {
+        yearHit = { ...yearHit, pending: null };
+        if (yearHit.data) return yearHit.data;
+        throw e;
+      });
+    yearHit = { ...yearHit, pending };
+    return pending;
+  }
+
+  // Today as it happens: read each time, one read at a time.
+  let livePending: Promise<LiveInfo> | null = null;
+  function liveData(): Promise<LiveInfo> {
+    livePending ??= (async () => {
+      const st = await settings();
+      const zone = resolveDisplay(st.raw as never, options, st.from).timeZone;
+      const now = clock();
+      const got = await load(liveStart(now, zone));
+      return live(got.calls, now, zone);
+    })().finally(() => {
+      livePending = null;
+    });
+    return livePending;
   }
 
   async function readPrefs(): Promise<Prefs> {
@@ -409,7 +463,10 @@ export async function startServer(options: ServerOptions = {}): Promise<Started>
         const given = req.headers["x-key-usage-token"] || url.searchParams.get("token");
         if (given !== token) return json(res, 401, { error: "missing or invalid token" });
         const spec = parseRange({ range: url.searchParams.get("range"), from: url.searchParams.get("from"), to: url.searchParams.get("to") });
-        if (url.pathname === "/api/usage") return json(res, 200, await data(spec, url.searchParams.get("fresh") === "1"));
+        const fresh = url.searchParams.get("fresh") === "1";
+        if (url.pathname === "/api/usage") return json(res, 200, await data(spec, fresh, parseFilter(url.searchParams)));
+        if (url.pathname === "/api/year") return json(res, 200, await yearData(fresh));
+        if (url.pathname === "/api/live") return json(res, 200, await liveData());
         if (url.pathname === "/api/prefs") {
           if (req.method === "PUT") {
             let body: unknown;
@@ -509,7 +566,7 @@ export async function startServer(options: ServerOptions = {}): Promise<Started>
   if (!server) throw new Error(`port ${requestedPort} is in use by something else; set this plugin's "port" option`);
   const addr = server.address();
   boundPort = typeof addr === "object" && addr ? addr.port : requestedPort;
-  if (!options.load) void refresh({ preset: "30d" }).catch(() => {});
+  if (!options.load) void refresh({ preset: "today" }).catch(() => {});
   const s = server;
   return { port: boundPort, token, close: () => stop(s) };
 }

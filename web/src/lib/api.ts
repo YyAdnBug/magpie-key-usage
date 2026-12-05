@@ -3,7 +3,7 @@
 // paths are relative, so they work at 127.0.0.1:<port>/ and behind magpie
 // web's proxy prefix alike.
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { Prefs, RangeSpec, Usage } from "@shared/types";
+import type { Filter, LiveInfo, Prefs, RangeSpec, Usage, YearInfo } from "@shared/types";
 
 const meta = (n: string) => document.querySelector<HTMLMetaElement>(`meta[name="${n}"]`)?.content || "";
 export const TOKEN = meta("key-usage-token");
@@ -24,7 +24,8 @@ export function rangeQuery(r: RangeSpec | null): string {
 }
 
 // The data for a range; `null` waits (the saved choice is not read yet).
-export function useUsage(range: RangeSpec | null) {
+// Live, it is read again every 15 seconds instead of every minute.
+export function useUsage(range: RangeSpec | null, every = 60_000) {
   const [data, setData] = useState<Usage | null>(null);
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
@@ -54,16 +55,19 @@ export function useUsage(range: RangeSpec | null) {
     void load(false);
     const id = setInterval(() => {
       if (!document.hidden) void load(false);
-    }, 60_000);
+    }, every);
     return () => clearInterval(id);
-  }, [load]);
+  }, [load, every]);
 
   return { data, error, loading, reload: () => load(true) };
 }
 
+// The range is not kept: every visit opens on today.
+const unranged = ({ range: _r, rangeFrom: _f, rangeTo: _t, ...rest }: Prefs): Prefs => rest;
+
 export async function getPrefs(): Promise<Prefs> {
   try {
-    return (await (await call("api/prefs")).json()) as Prefs;
+    return unranged((await (await call("api/prefs")).json()) as Prefs);
   } catch {
     return {};
   }
@@ -73,7 +77,7 @@ let timer: ReturnType<typeof setTimeout> | undefined;
 export function savePrefs(p: Prefs): void {
   clearTimeout(timer);
   timer = setTimeout(() => {
-    void call("api/prefs", { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify(p) }).catch(() => {});
+    void call("api/prefs", { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify(unranged(p)) }).catch(() => {});
   }, 400);
 }
 
@@ -81,4 +85,62 @@ export async function exportCSV(dim: string, range: RangeSpec): Promise<string> 
   const res = await call(`api/export.csv?dim=${encodeURIComponent(dim)}&${rangeQuery(range)}`);
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   return (await res.text()).replace(/^\uFEFF/, "");
+}
+
+// One range narrowed to a key and/or a model, for a printout.
+export async function fetchUsage(range: RangeSpec, filter: Filter): Promise<Usage> {
+  const q = new URLSearchParams(rangeQuery(range));
+  if (filter.key) q.set("key", filter.key);
+  if (filter.model) q.set("model", filter.model);
+  const res = await call(`api/usage?${q}`);
+  const body = await res.json();
+  if (!res.ok) throw new Error(body?.error || `HTTP ${res.status}`);
+  return body as Usage;
+}
+
+// A year of days, for the calendar and the badges; read again every 10 minutes.
+export function useYear(): YearInfo | null {
+  const [data, setData] = useState<YearInfo | null>(null);
+  useEffect(() => {
+    let gone = false;
+    const get = async () => {
+      try {
+        const res = await call("api/year");
+        if (res.ok && !gone) setData((await res.json()) as YearInfo);
+      } catch {
+        // the panels wait
+      }
+    };
+    void get();
+    const id = setInterval(() => !document.hidden && void get(), 600_000);
+    return () => {
+      gone = true;
+      clearInterval(id);
+    };
+  }, []);
+  return data;
+}
+
+// Today as it happens, every 5 seconds while on and seen.
+export function useLive(on: boolean): LiveInfo | null {
+  const [data, setData] = useState<LiveInfo | null>(null);
+  useEffect(() => {
+    if (!on) return;
+    let gone = false;
+    const get = async () => {
+      try {
+        const res = await call("api/live");
+        if (res.ok && !gone) setData((await res.json()) as LiveInfo);
+      } catch {
+        // try again on the next tick
+      }
+    };
+    void get();
+    const id = setInterval(() => !document.hidden && void get(), 5_000);
+    return () => {
+      gone = true;
+      clearInterval(id);
+    };
+  }, [on]);
+  return on ? data : null;
 }

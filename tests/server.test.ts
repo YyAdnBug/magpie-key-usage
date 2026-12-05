@@ -143,7 +143,7 @@ describe("the service", () => {
     }
   });
 
-  test("each range is its own answer; a bad range reads 30 days", async () => {
+  test("each range is its own answer; a bad range reads today", async () => {
     const s = await serve();
     try {
       const { token } = await tokenOf(s.base);
@@ -153,8 +153,19 @@ describe("the service", () => {
       expect((await get("range=all")).range.prev).toBeNull();
       const c = await get("range=custom&from=2026-01-02&to=2026-01-01");
       expect(c.range).toMatchObject({ preset: "custom", fromDay: "2026-01-01", toDay: "2026-01-02" });
-      expect((await get("range=bogus")).range.preset).toBe("30d");
-      expect((await get("range=custom&from=nope")).range.preset).toBe("30d");
+      expect((await get("range=14d")).range.days).toBe(14);
+      expect((await get("range=bogus")).range.preset).toBe("today");
+      expect((await get("range=custom&from=nope")).range.preset).toBe("today");
+      // a key and a model: the printouts' filter
+      expect((await get("range=today&key=k1")).totals.range.calls).toBe(1);
+      expect((await get("range=today&key=other")).totals.range.calls).toBe(0);
+      expect((await get("range=today&key=k1&model=p%2Fm")).filter).toEqual({ key: "k1", model: "p/m" });
+      const y = await (await fetch(`${s.base}/api/year`, { headers: { "x-key-usage-token": token } })).json();
+      expect(y.stats.calls).toBe(1);
+      const l = await (await fetch(`${s.base}/api/live`, { headers: { "x-key-usage-token": token } })).json();
+      expect(l.today.calls).toBe(1);
+      expect(l.recent).toHaveLength(1);
+      expect((await fetch(`${s.base}/api/year`)).status).toBe(401);
     } finally {
       await s.close();
     }

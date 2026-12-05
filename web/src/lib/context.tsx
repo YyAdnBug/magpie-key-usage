@@ -3,7 +3,8 @@
 // ranking of its dimension, so a key keeps its colour across charts).
 import { createContext, useContext } from "react";
 import { fmtOf, type Fmt } from "@shared/format";
-import type { Dim, Metric, Prefs, RangeSpec, Usage } from "@shared/types";
+import type { Dim, Metric, Prefs, RangeSpec, Usage, YearInfo } from "@shared/types";
+import type { Kind } from "@/print/draw";
 import { OTHER, PALETTE } from "@/charts/common";
 import type { Words } from "./i18n";
 import { fmtMetric } from "./model";
@@ -17,6 +18,11 @@ export interface Ctx {
   setPrefs: (p: Partial<Prefs>) => void;
   range: RangeSpec;
   loading: boolean;
+  year: YearInfo | null;
+  live: boolean;
+  setLive: (on: boolean) => void;
+  openPrint: (kind: Kind) => void;
+  openRecap: () => void;
 }
 
 export const UsageCtx = createContext<Ctx | null>(null);
@@ -42,8 +48,8 @@ export function colorOf(u: Usage, dim: Dim, id: string): string {
 
 // The display units: the page's own choice (auto follows Magpie's setting).
 export function rangeOf(p: Prefs): RangeSpec {
-  const preset = p.range ?? "30d";
-  if (preset === "custom") return p.rangeFrom && p.rangeTo ? { preset, from: p.rangeFrom, to: p.rangeTo } : { preset: "30d" };
+  const preset = p.range ?? "today";
+  if (preset === "custom") return p.rangeFrom && p.rangeTo ? { preset, from: p.rangeFrom, to: p.rangeTo } : { preset: "today" };
   return { preset };
 }
 

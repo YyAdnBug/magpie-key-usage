@@ -17,14 +17,17 @@ import { delta, deltaText, filterRows, liveRows, prevName, rangeName, rowLabel, 
 import { cn } from "@/lib/utils";
 import { compact, full, money } from "@shared/format";
 import { metricOf, totalTokens } from "@shared/metrics";
-import { DIMS, WINDOWS, type Dim, type Row, type Totals, type WinKey } from "@shared/types";
+import { DIMS, WINDOWS, type Dim, type RangePreset, type Row, type Totals, type WinKey } from "@shared/types";
 
-const COLS: WinKey[] = ["range", ...WINDOWS];
+// a fixed window the picked range already is (today, 7 days, this month)
+// is not shown twice
+const SAME: Partial<Record<RangePreset, WinKey>> = { today: "today", "7d": "week", month: "month" };
 
 export function DetailTable() {
   const { u, w, metric, prefs, setPrefs, color } = useCtx();
   const dim: Dim = prefs.dim ?? "key";
-  const sortWin: WinKey = prefs.sortWin ?? "range";
+  const COLS: WinKey[] = ["range", ...WINDOWS.filter((c) => c !== SAME[u.range.preset])];
+  const sortWin: WinKey = COLS.includes(prefs.sortWin ?? "range") ? (prefs.sortWin ?? "range") : "range";
   const [open, setOpen] = useState<Set<string>>(new Set());
   const [all, setAll] = useState(false);
   const [q, setQ] = useState("");

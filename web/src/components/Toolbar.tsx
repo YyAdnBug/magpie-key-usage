@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Check, Download, FileText, Printer, ReceiptText, RefreshCw, Settings2, Sparkles, Wallet } from "lucide-react";
+import { Check, Download, PartyPopper, Printer, RefreshCw, Settings2, Wallet } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuRadioGroup, DropdownMenuRadioItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
@@ -8,18 +8,16 @@ import { Label } from "@/components/ui/label";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { exportCSV } from "@/lib/api";
-import { PrintDialog } from "@/print/PrintDialog";
-import type { Kind } from "@/print/draw";
+import { KINDS } from "@/print/kinds";
 import { useCtx } from "@/lib/context";
 import { cn } from "@/lib/utils";
 import { parseAmount } from "@shared/format";
 import { METRICS, type Metric, type Prefs } from "@shared/types";
 
 export function Toolbar({ onRefresh }: { onRefresh: () => void }) {
-  const { u, w, metric, prefs, setPrefs, range, loading } = useCtx();
+  const { u, w, metric, prefs, setPrefs, range, loading, live, setLive, openPrint, openRecap } = useCtx();
   const [budget, setBudget] = useState(false);
   const [csv, setCsv] = useState<string | null>(null);
-  const [print, setPrint] = useState<Kind | null>(null);
   const hints: Partial<Record<Metric, string>> = { total: w.m_total_hint, io: w.m_io_hint };
   const auto = u.display.chineseUnits ? w.unitsZh : w.unitsEn;
 
@@ -53,6 +51,23 @@ export function Toolbar({ onRefresh }: { onRefresh: () => void }) {
         </TabsList>
       </Tabs>
 
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <Button variant={live ? "default" : "outline"} size="sm" onClick={() => setLive(!live)} aria-pressed={live}>
+            <span className="relative flex size-2">
+              {live && <span className="absolute inline-flex size-full animate-ping rounded-full bg-current opacity-75" />}
+              <span className={cn("relative inline-flex size-2 rounded-full", live ? "bg-current" : "bg-muted-foreground/50")} />
+            </span>
+            {w.live}
+          </Button>
+        </TooltipTrigger>
+        <TooltipContent>{w.liveHint}</TooltipContent>
+      </Tooltip>
+      <Button variant="outline" size="sm" onClick={openRecap}>
+        <PartyPopper />
+        {w.wrapped}
+      </Button>
+
       <DropdownMenu>
         <DropdownMenuTrigger asChild>
           <Button size="sm">
@@ -60,19 +75,13 @@ export function Toolbar({ onRefresh }: { onRefresh: () => void }) {
             {w.print}
           </Button>
         </DropdownMenuTrigger>
-        <DropdownMenuContent align="end" className="w-48">
-          <DropdownMenuItem onSelect={() => setPrint("receipt")}>
-            <ReceiptText />
-            {w.receipt}
-          </DropdownMenuItem>
-          <DropdownMenuItem onSelect={() => setPrint("bill")}>
-            <FileText />
-            {w.bill}
-          </DropdownMenuItem>
-          <DropdownMenuItem onSelect={() => setPrint("card")}>
-            <Sparkles />
-            {w.card}
-          </DropdownMenuItem>
+        <DropdownMenuContent align="end" className="w-44">
+          {KINDS.map(({ kind, icon: Icon, label }) => (
+            <DropdownMenuItem key={kind} onSelect={() => openPrint(kind)}>
+              <Icon />
+              {label(w)}
+            </DropdownMenuItem>
+          ))}
           <DropdownMenuSeparator />
           <DropdownMenuItem onSelect={() => void doExport()}>
             <Download />
@@ -108,8 +117,6 @@ export function Toolbar({ onRefresh }: { onRefresh: () => void }) {
       <Button variant="outline" size="icon-sm" onClick={onRefresh} disabled={loading} title={w.refresh} aria-label={w.refresh}>
         <RefreshCw className={cn(loading && "animate-spin")} />
       </Button>
-
-      <PrintDialog open={print != null} onOpenChange={(o) => !o && setPrint(null)} initial={print ?? "receipt"} />
 
       <BudgetDialog open={budget} onOpenChange={setBudget} />
       <Dialog open={csv != null} onOpenChange={(o) => !o && setCsv(null)}>

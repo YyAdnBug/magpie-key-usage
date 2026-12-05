@@ -341,7 +341,12 @@ export function insights(u: Usage, m: Metric, f: Fmt, w: Words): Insight[] {
   const peak = byHour.indexOf(Math.max(...byHour));
   const peakTotal = sum(byHour);
   const hh = String(peak).padStart(2, "0");
-  out.push({ id: "peak", label: w.peak, value: peakTotal ? `${hh}:00–${hh}:59` : "—", sub: peakTotal ? `${pct(byHour[peak] / peakTotal, 0)} · ${F(byHour[peak])}` : "" });
+  // one day's busiest hour is its busiest point already: say how late it went
+  const late = r.highlights?.latest;
+  if (r.days === 1 && late) {
+    const at = new Intl.DateTimeFormat("en-GB", { timeZone: u.timeZone, hour: "2-digit", minute: "2-digit" }).format(new Date(late.t));
+    out.push({ id: "latest", label: w.wrapNight, value: at, sub: labelOf(u, "model", late.model, w) });
+  } else out.push({ id: "peak", label: w.peak, value: peakTotal ? `${hh}:00–${hh}:59` : "—", sub: peakTotal ? `${pct(byHour[peak] / peakTotal, 0)} · ${F(byHour[peak])}` : "" });
 
   // per day over the days of the range that have begun
   const begun = Math.max(1, Math.min(r.days, Math.ceil((Date.parse(r.until) - Date.parse(r.from)) / DAY)));

@@ -1,5 +1,6 @@
 import { describe, expect, test } from "vitest";
-import { aggregate, earliestStart, NO_KEY, periods } from "../src/aggregate";
+import { aggregate, earliestStart, longestRun, NO_KEY, periods } from "../src/aggregate";
+import { live, year, yearStart } from "../src/fun";
 import { call, callFromCSV, callFromRecord, type Call } from "../src/source";
 import { parseCSV, parseCSVObjects } from "../src/csv";
 import { totalTokens, ioTokens, cacheHitRate, metricOf } from "../src/shared/metrics";
@@ -46,7 +47,7 @@ describe("windows and comparisons", () => {
     expect(r.totals.today.calls).toBe(1);
     expect(r.totals.week.calls).toBe(3);
     expect(r.totals.month.calls).toBe(2);
-    expect(r.calls).toBe(4); // the picked range: 30 days by default
+    expect(r.calls).toBe(1); // the picked range: today by default
   });
 
   test("each window against the same span before it", () => {
@@ -203,6 +204,96 @@ describe("the picked range", () => {
     expect(k1.windows.range.calls).toBe(1);
     expect(k1.prev.calls).toBe(0);
     expect(r.range.recent[0].t > r.range.recent[1].t).toBe(true);
+  });
+});
+
+describe("days, highlights and anomalies", () => {
+  test("14 days by the day; each day's tokens, calls and top model", () => {
+    const calls = [
+      mk(t(12, 4, 10), { model: "big", input: 5000 }),
+      mk(t(12, 4, 11)),
+      mk(t(11, 21, 9)), // the range's first day
+      mk(t(11, 20, 9)), // the day before it: the span before
+    ];
+    const r = aggregate(calls, { now: NOW, timeZone: TZ, range: { preset: "14d" } });
+    expect(r.range).toMatchObject({ fromDay: "2026-11-21", toDay: "2026-12-04", days: 14, granularity: "day" });
+    expect(r.range.daily).toHaveLength(14);
+    expect(r.range.daily[0]).toMatchObject({ day: "2026-11-21", calls: 1, tokens: 110 });
+    expect(r.range.daily[13]).toMatchObject({ day: "2026-12-04", calls: 2, tokens: 5010 + 110, top: "big" });
+    expect(r.range.highlights.activeDays).toBe(2);
+    expect(r.prev.range.calls).toBe(1);
+  });
+
+  test("the dearest and biggest calls, the latest at night, the streak", () => {
+    const calls = [
+      mk(t(12, 1, 23), { cost: 0.5 }),
+      mk(t(12, 2, 3), { cost: 2, input: 9 }), // 03:00: later at night than 23:00
+      mk(t(12, 3, 6), { input: 90_000 }), // 06:00: the earliest, from 05:00
+      mk(t(12, 4, 12), { cost: 1 }),
+    ];
+    const h = aggregate(calls, { now: NOW, timeZone: TZ, range: { preset: "7d" } }).range.highlights;
+    expect(h.topCost.map((c) => c.cost)).toEqual([2, 1, 0.5, 0.01]);
+    expect(h.topTokens[0].input).toBe(90_000);
+    expect(new Date(h.latest!.t).getTime()).toBe(t(12, 2, 3).getTime());
+    expect(new Date(h.earliest!.t).getTime()).toBe(t(12, 3, 6).getTime());
+    expect(h.night).toBe(1);
+    expect(h.streak).toBe(4);
+    expect(longestRun([true, false, true, true, false])).toBe(2);
+  });
+
+  test("a key far busier today than by now on a usual day", () => {
+    const calls: Call[] = [];
+    // a steady key, 200K a day; a bursting one, 50K a day and 1M today
+    for (let d = 1; d <= 7; d += 1) {
+      calls.push(mk(t(12, 4 - d, 9), { callerKeyId: "steady", input: 200_000 }));
+      calls.push(mk(t(12, 4 - d, 9), { callerKeyId: "burst", input: 50_000 }));
+      calls.push(mk(t(12, 4 - d, 23, TZ), { callerKeyId: "burst", input: 5_000_000 })); // after "now" (23:00 on the day): not counted
+    }
+    calls.push(mk(t(12, 4, 9), { callerKeyId: "steady", input: 210_000 }));
+    calls.push(mk(t(12, 4, 9), { callerKeyId: "burst", input: 1_000_000 }));
+    const a = aggregate(calls, { now: at(2026, 12, 4, TZ, 22), timeZone: TZ }).anomalies;
+    const keys = a.filter((x) => x.dim === "key");
+    expect(keys.map((x) => x.id)).toEqual(["burst"]);
+    expect(keys[0].usual).toBe(50_010);
+  });
+
+  test("a filter narrows everything to one key and one model", () => {
+    const calls = [
+      mk(t(12, 4, 9), { callerKeyId: "a", model: "m1" }),
+      mk(t(12, 4, 9), { callerKeyId: "a", model: "m2" }),
+      mk(t(12, 4, 9), { callerKeyId: "b", model: "m1" }),
+    ];
+    const r = aggregate(calls, { now: NOW, timeZone: TZ, filter: { key: "a", model: "anthropic/m1" } });
+    expect(r.totals.range.calls).toBe(1);
+    expect(r.dimensions.key.map((x) => x.id)).toEqual(["a"]);
+    expect(r.filter).toEqual({ key: "a", model: "anthropic/m1" });
+    expect(aggregate(calls, { now: NOW, timeZone: TZ, filter: { key: "a" } }).totals.range.calls).toBe(2);
+  });
+});
+
+describe("the year and the live view", () => {
+  test("53 weeks from a Monday; streaks; badges' numbers", () => {
+    const start = yearStart(NOW, TZ);
+    expect(new Date(start + 12 * 3_600_000).getUTCDay()).toBe(1);
+    const calls = [mk(t(12, 1, 2)), mk(t(12, 2, 6)), mk(t(12, 3, 12)), mk(t(12, 4, 12), { input: 2_000_000, callerKeyId: "k" }), mk(t(11, 28, 12))];
+    const y = year(calls, NOW, TZ);
+    expect(y.days[0]).toBe(dayKey(start, TZ));
+    expect(y.days.at(-1)).toBe("2026-12-04");
+    expect(y.days.length).toBeGreaterThan(52 * 7);
+    expect(y.stats).toMatchObject({ activeDays: 5, streak: 4, current: 4, night: 1, early: 1, keys: 1, weekendDays: 1, maxCall: 2_000_010 });
+    expect(y.stats.busiest?.day).toBe("2026-12-04");
+  });
+
+  test("today's totals, the last hour by the minute, the burn rate", () => {
+    const now = NOW + 45_000; // 45s into the minute: the last point
+    const calls = [mk(new Date(now - 30_000), { input: 600 }), mk(new Date(now - 3 * 60_000)), mk(new Date(now - 2 * 3_600_000))];
+    const l = live(calls, now, TZ);
+    expect(l.today.calls).toBe(3);
+    expect(l.minutes.tokens).toHaveLength(60);
+    expect(l.minutes.tokens[59]).toBe(610);
+    expect(l.perMinute).toBe(Math.round((610 + 110) / 5));
+    expect(l.recent[0].input).toBe(600);
+    expect(new Set(l.recent.map((c) => c.id)).size).toBe(3);
   });
 });
 

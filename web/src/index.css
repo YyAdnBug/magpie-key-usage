@@ -122,3 +122,32 @@
     font-feature-settings: "tnum" 1;
   }
 }
+
+/* a row that has just arrived (the live view) */
+@keyframes flash {
+  0% {
+    opacity: 0;
+    transform: translateY(-6px);
+    background-color: color-mix(in oklab, var(--primary) 24%, transparent);
+  }
+  12% {
+    opacity: 1;
+    transform: none;
+  }
+  100% {
+    background-color: transparent;
+  }
+}
+.flash {
+  animation: flash 3s ease-out;
+}
+
+/* the recap's page bar */
+@keyframes grow {
+  from {
+    width: 0%;
+  }
+  to {
+    width: 100%;
+  }
+}

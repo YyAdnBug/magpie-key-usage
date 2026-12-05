@@ -2,23 +2,34 @@ import { useEffect, useMemo, useState } from "react";
 import { AlertCircle } from "lucide-react";
 import { Skeleton } from "@/components/ui/skeleton";
 import { TooltipProvider } from "@/components/ui/tooltip";
+import { AnomalyBanner } from "@/components/AnomalyBanner";
 import { DetailTable } from "@/components/DetailTable";
+import { FunFacts, HallOfFame } from "@/components/FunPanels";
+import { LivePanel } from "@/components/LivePanel";
 import { HeatPanel, InsightsPanel, MixPanel, SharePanel } from "@/components/Panels";
 import { RangeBar } from "@/components/RangeBar";
 import { RecentCalls } from "@/components/RecentCalls";
 import { SummaryCards } from "@/components/SummaryCards";
 import { Toolbar } from "@/components/Toolbar";
 import { TrendPanel } from "@/components/TrendPanel";
-import { BOOT_LANG, getPrefs, savePrefs, useUsage } from "@/lib/api";
+import { Wrapped } from "@/components/Wrapped";
+import { BadgesPanel, CalendarPanel } from "@/components/YearPanels";
+import { BOOT_LANG, getPrefs, savePrefs, useUsage, useYear } from "@/lib/api";
 import { fmtFor, rangeOf, useCtx, UsageCtx } from "@/lib/context";
 import { words } from "@/lib/i18n";
+import type { Kind } from "@/print/draw";
+import { PrintDialog } from "@/print/PrintDialog";
 import type { Prefs } from "@shared/types";
 
 export function App() {
   const [prefs, setPrefsState] = useState<Prefs | null>(null);
   const range = useMemo(() => (prefs ? rangeOf(prefs) : null), [prefs]);
-  const { data, error, loading, reload } = useUsage(range);
+  const [live, setLive] = useState(false);
+  const { data, error, loading, reload } = useUsage(range, live ? 15_000 : 60_000);
+  const year = useYear();
   const [lang, setLang] = useState(BOOT_LANG);
+  const [print, setPrint] = useState<Kind | null>(null);
+  const [recap, setRecap] = useState(false);
 
   useEffect(() => {
     void getPrefs().then((p) => setPrefsState((cur) => ({ ...p, ...(cur ?? {}) })));
@@ -49,8 +60,11 @@ export function App() {
   }, [w]);
 
   const ctx = useMemo(
-    () => (data && prefs && range ? { u: data, w, f: fmtFor(data, prefs.units), metric: prefs.metric ?? "total", prefs, setPrefs, range, loading } : null),
-    [data, w, prefs, range, loading],
+    () =>
+      data && prefs && range
+        ? { u: data, w, f: fmtFor(data, prefs.units), metric: prefs.metric ?? "total", prefs, setPrefs, range, loading, year, live, setLive, openPrint: setPrint, openRecap: () => setRecap(true) }
+        : null,
+    [data, w, prefs, range, loading, year, live],
   );
 
   return (
@@ -85,6 +99,8 @@ export function App() {
                 {w.failed}: {error}
               </div>
             )}
+            <AnomalyBanner />
+            {live && <LivePanel />}
             <SummaryCards />
             <RangeBar />
             <TrendPanel />
@@ -93,12 +109,22 @@ export function App() {
               <SharePanel />
             </div>
             <InsightsPanel />
+            <div className="grid gap-3 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.6fr)]">
+              <FunFacts />
+              <HallOfFame />
+            </div>
             <DetailTable />
             <div className="grid gap-3 xl:grid-cols-[minmax(0,2fr)_minmax(0,1fr)]">
               <RecentCalls />
               <HeatPanel />
             </div>
+            <div className="grid gap-3 xl:grid-cols-[minmax(0,1.7fr)_minmax(0,1fr)]">
+              <CalendarPanel />
+              <BadgesPanel />
+            </div>
             <Footer />
+            <PrintDialog open={print != null} onOpenChange={(o) => !o && setPrint(null)} initial={print ?? "receipt"} />
+            <Wrapped open={recap} onOpenChange={setRecap} />
           </UsageCtx.Provider>
         )}
       </main>

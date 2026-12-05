@@ -12,11 +12,11 @@ const HOUR = 3_600_000;
 const DAY_RE = /^\d{4}-\d{2}-\d{2}$/;
 
 export function parseRange(q: { range?: string | null; from?: string | null; to?: string | null }): RangeSpec {
-  const preset = (RANGE_PRESETS as readonly string[]).includes(String(q.range)) ? (q.range as RangePreset) : "30d";
+  const preset = (RANGE_PRESETS as readonly string[]).includes(String(q.range)) ? (q.range as RangePreset) : "today";
   if (preset !== "custom") return { preset };
   const from = DAY_RE.test(String(q.from)) ? String(q.from) : "";
   const to = DAY_RE.test(String(q.to)) ? String(q.to) : "";
-  if (!from || !to) return { preset: "30d" };
+  if (!from || !to) return { preset: "today" };
   return from <= to ? { preset, from, to } : { preset, from: to, to: from };
 }
 
@@ -50,6 +50,9 @@ export function resolveRange(spec: RangeSpec, now: number, zone: string, first?:
       break;
     case "7d":
       a = addDays(today, -6);
+      break;
+    case "14d":
+      a = addDays(today, -13);
       break;
     case "90d":
       a = addDays(today, -89);

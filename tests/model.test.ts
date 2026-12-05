@@ -9,6 +9,9 @@ import { words } from "../web/src/lib/i18n";
 import { cumulative, delta, deltaText, filterRows, insights, monthForecast, prevName, rangeName, shareItems, topSeries, trendModel } from "../web/src/lib/model";
 import type { RangeSpec } from "../src/shared/types";
 import { printout } from "../web/src/print/data";
+import { code } from "../web/src/print/more";
+import { badges, duration, forScale, health, nice, persona, swing } from "../web/src/lib/fun";
+import { year } from "../src/fun";
 
 const TZ = "Asia/Tokyo";
 const NOW = at(2026, 12, 4, TZ, 23);
@@ -148,5 +151,75 @@ describe("share, insights, filter", () => {
     expect(rows.length).toBe(2);
     expect(rows[0].forcedOpen).toBe(true);
     expect(filterRows(u.dimensions.key, "zzz")).toHaveLength(0);
+  });
+});
+
+describe("the fun parts", () => {
+  const f = fmtOf({ chineseUnits: false, currency: "usd", rate: 1 });
+
+  test("badges from the year: earned, or how far along", () => {
+    const days = [1, 2, 3, 4].map((d) => mk(t(12, d, 3), { input: 400_000, callerKeyId: `k${d}` }));
+    const b = Object.fromEntries(badges(year(days, NOW, TZ).stats, en, f).map((x) => [x.id, x]));
+    expect(b.m1.got).toBe(true); // 4 × 401,110
+    expect(b.m100.got).toBe(false);
+    expect(b.team.got).toBe(true);
+    expect(b.week.progress).toBeCloseTo(4 / 7);
+    expect(b.owl.now).toBe("4");
+    expect(b.owl.goal).toBe("10");
+    expect(b.spender.desc).toContain("$100.00");
+  });
+
+  test("for scale: books, time and coffee; nothing that rounds to nothing", () => {
+    const tot = { calls: 10, errors: 0, input: 0, output: 120_000, cacheRead: 1_640_000, cacheWrite: 0, reasoning: 0, cost: 25, unpriced: 0 };
+    const lines = forScale(tot, f, en);
+    expect(lines.find((x) => x.id === "threeBody")?.text).toBe("≈ 2 × The Three-Body Problem trilogy");
+    expect(lines.find((x) => x.id === "coffee")?.text).toBe("≈ 5 cups of coffee");
+    expect(forScale({ ...tot, cost: 0 }, f, en).some((x) => x.id === "coffee")).toBe(false);
+    expect(nice(1234.5)).toBe("1,235");
+    expect(nice(0.1234)).toBe("0.12");
+    expect(duration(90, zh)).toBe("1.5 小时");
+    expect(duration(3 * 525_600, en)).toBe("3 years");
+  });
+
+  test("persona and swing", () => {
+    expect(persona(usage([mk(t(12, 4))]))).toBe("newbie");
+    const owls = Array.from({ length: 30 }, (_, i) => mk(t(12, 4, i % 3), { input: 100_000 }));
+    expect(persona(usage(owls, { preset: "7d" }))).toBe("owl");
+    expect(swing([{ tokens: 10 }, { tokens: 10 }, { tokens: 10 }] as never)).toBe(0);
+    expect(swing([{ tokens: 1 }] as never)).toBeNull();
+  });
+
+  test("the health check-up flags what is off and scores the rest", () => {
+    const calls = Array.from({ length: 20 }, (_, i) => mk(t(12, 4, 12), { failed: i < 4 }));
+    const h = health(usage(calls, { preset: "today" }), f, en);
+    const by = Object.fromEntries(h.items.map((i) => [i.id, i]));
+    expect(by.error.flag).toBe("high");
+    expect(by.error.value).toBe("20%");
+    expect(by.cache.flag).toBe("ok");
+    expect(h.score).toBeGreaterThan(0);
+    expect(h.score).toBeLessThan(100);
+    expect(h.advice).toContain(en.adv_error);
+  });
+
+  test("a narrowed printout says what it is narrowed to; awards and days", () => {
+    const calls = [mk(t(12, 4), { callerKeyId: "k1", callerKeyName: "alpha" }), mk(t(12, 3), { callerKeyId: "k2", callerKeyName: "beta", input: 9000 })];
+    const all = printout(usage(calls, { preset: "7d" }), en);
+    expect(all.only).toBe("");
+    expect(all.daily).toHaveLength(7);
+    expect(all.mentions.map((m) => m.title)).toEqual([en.aw_cache, en.aw_calls, en.aw_thrift, en.aw_model]);
+    const a = aggregate(calls, { now: NOW, timeZone: TZ, range: { preset: "7d" }, filter: { key: "k1" } });
+    const one = printout({ ...usage(calls), ...a } as Usage, en, f, "alpha");
+    expect(one.only).toBe("alpha");
+    expect(one.lines.map((l) => l.name)).toEqual(["alpha"]);
+    expect(code("claude-opus-5")).toBe("CO5");
+    expect(code("deepseek-v4")).toBe("DV4");
+    expect(code("gpt-6.1")).toBe("G61");
+  });
+
+  test("a single day's insights say how late it went, not its busiest hour twice", () => {
+    const u1 = usage([mk(t(12, 4, 9)), mk(t(12, 4, 2))], { preset: "today" });
+    const ids = insights(u1, "total", f, en).map((i) => i.id);
+    expect(ids).toContain("latest");
+    expect(ids).not.toContain("peak");
   });
 });
