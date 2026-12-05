@@ -8,7 +8,7 @@ const models: [string, string, number][] = [["anthropic", "claude-opus-5", 15], 
 let seed = 11;
 const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
 const now = Date.now();
-const start = new Date(new Date().getFullYear(), new Date().getMonth() - 1, 1).getTime();
+const start = Date.now() - 120 * 86_400_000;
 const calls: Call[] = [];
 for (let t = start; t < now; t += 60_000 * 7) {
   const d = new Date(t);

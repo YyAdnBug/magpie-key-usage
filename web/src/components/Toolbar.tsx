@@ -1,27 +1,30 @@
 import { useState } from "react";
-import { Check, Download, RefreshCw, Settings2, Wallet } from "lucide-react";
+import { Check, Download, FileText, Printer, ReceiptText, RefreshCw, Settings2, Sparkles, Wallet } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
-import { DropdownMenu, DropdownMenuContent, DropdownMenuLabel, DropdownMenuRadioGroup, DropdownMenuRadioItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuRadioGroup, DropdownMenuRadioItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { exportCSV } from "@/lib/api";
+import { PrintDialog } from "@/print/PrintDialog";
+import type { Kind } from "@/print/draw";
 import { useCtx } from "@/lib/context";
 import { cn } from "@/lib/utils";
 import { parseAmount } from "@shared/format";
 import { METRICS, type Metric, type Prefs } from "@shared/types";
 
-export function Toolbar({ loading, onRefresh }: { loading: boolean; onRefresh: () => void }) {
-  const { u, w, metric, prefs, setPrefs } = useCtx();
+export function Toolbar({ onRefresh }: { onRefresh: () => void }) {
+  const { u, w, metric, prefs, setPrefs, range, loading } = useCtx();
   const [budget, setBudget] = useState(false);
   const [csv, setCsv] = useState<string | null>(null);
+  const [print, setPrint] = useState<Kind | null>(null);
   const hints: Partial<Record<Metric, string>> = { total: w.m_total_hint, io: w.m_io_hint };
   const auto = u.display.chineseUnits ? w.unitsZh : w.unitsEn;
 
   const doExport = async () => {
-    const text = await exportCSV(prefs.dim ?? "key");
+    const text = await exportCSV(prefs.dim ?? "key", range);
     try {
       const a = document.createElement("a");
       a.href = URL.createObjectURL(new Blob(["\uFEFF" + text], { type: "text/csv;charset=utf-8" }));
@@ -36,7 +39,7 @@ export function Toolbar({ loading, onRefresh }: { loading: boolean; onRefresh: (
   };
 
   return (
-    <div className="flex flex-wrap items-center gap-2">
+    <div className="flex flex-wrap items-center gap-1.5">
       <Tabs value={metric} onValueChange={(v) => setPrefs({ metric: v as Metric })}>
         <TabsList>
           {METRICS.map((m) => (
@@ -49,6 +52,34 @@ export function Toolbar({ loading, onRefresh }: { loading: boolean; onRefresh: (
           ))}
         </TabsList>
       </Tabs>
+
+      <DropdownMenu>
+        <DropdownMenuTrigger asChild>
+          <Button size="sm">
+            <Printer />
+            {w.print}
+          </Button>
+        </DropdownMenuTrigger>
+        <DropdownMenuContent align="end" className="w-48">
+          <DropdownMenuItem onSelect={() => setPrint("receipt")}>
+            <ReceiptText />
+            {w.receipt}
+          </DropdownMenuItem>
+          <DropdownMenuItem onSelect={() => setPrint("bill")}>
+            <FileText />
+            {w.bill}
+          </DropdownMenuItem>
+          <DropdownMenuItem onSelect={() => setPrint("card")}>
+            <Sparkles />
+            {w.card}
+          </DropdownMenuItem>
+          <DropdownMenuSeparator />
+          <DropdownMenuItem onSelect={() => void doExport()}>
+            <Download />
+            {w.export}
+          </DropdownMenuItem>
+        </DropdownMenuContent>
+      </DropdownMenu>
 
       <DropdownMenu>
         <DropdownMenuTrigger asChild>
@@ -74,14 +105,11 @@ export function Toolbar({ loading, onRefresh }: { loading: boolean; onRefresh: (
         <Wallet />
         {w.budget}
       </Button>
-      <Button variant="outline" size="sm" onClick={() => void doExport()}>
-        <Download />
-        {w.export}
-      </Button>
-      <Button variant="outline" size="sm" onClick={onRefresh} disabled={loading}>
+      <Button variant="outline" size="icon-sm" onClick={onRefresh} disabled={loading} title={w.refresh} aria-label={w.refresh}>
         <RefreshCw className={cn(loading && "animate-spin")} />
-        {w.refresh}
       </Button>
+
+      <PrintDialog open={print != null} onOpenChange={(o) => !o && setPrint(null)} initial={print ?? "receipt"} />
 
       <BudgetDialog open={budget} onOpenChange={setBudget} />
       <Dialog open={csv != null} onOpenChange={(o) => !o && setCsv(null)}>
@@ -90,7 +118,7 @@ export function Toolbar({ loading, onRefresh }: { loading: boolean; onRefresh: (
             <DialogTitle>{w.export}</DialogTitle>
             <DialogDescription>{w.exportHint}</DialogDescription>
           </DialogHeader>
-          <textarea readOnly value={csv ?? ""} spellCheck={false} className="h-64 w-full resize-y rounded-md border bg-muted p-2 font-mono text-[11.5px]" />
+          <textarea readOnly value={csv ?? ""} spellCheck={false} className="h-64 w-full resize-y rounded-md border bg-muted p-2 font-mono text-[11px]" />
           <DialogFooter>
             <Button variant="outline" onClick={() => setCsv(null)}>
               {w.close}

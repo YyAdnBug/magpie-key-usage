@@ -9,5 +9,12 @@ interface MagpieTheme {
 }
 
 interface Window {
-  magpie?: { onTheme?: (fn: (t: MagpieTheme) => void) => void };
+  magpie?: {
+    inFrame?: boolean;
+    onTheme?: (fn: (t: MagpieTheme) => void) => void;
+    image?: {
+      copy: (png: Blob) => Promise<unknown>;
+      save: (png: Blob, name: string) => Promise<{ path?: string } | undefined>;
+    };
+  };
 }

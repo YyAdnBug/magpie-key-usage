@@ -15,10 +15,11 @@ import { homedir } from "node:os";
 import { dirname, extname, join, normalize, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { aggregate, earliestStart } from "./aggregate";
+import { parseRange } from "./range";
 import { csvCell } from "./csv";
 import { readMagpieSettings, resolveDisplay, type DisplayOptions } from "./settings";
-import type { Dim, Prefs, Usage } from "./shared/types";
-import { DIMS, WINDOWS } from "./shared/types";
+import type { Dim, Prefs, RangeSpec, Usage } from "./shared/types";
+import { DIMS, RANGE_PRESETS, WINDOWS } from "./shared/types";
 import { totalTokens } from "./shared/metrics";
 import { loadCalls, type Call, type SourceInfo } from "./source";
 import { VERSION } from "./version";
@@ -40,7 +41,7 @@ export interface ServerOptions extends DisplayOptions {
   prefsFile?: string;
   uiDir?: string;
   // tests: calls without running magpie, and settings
-  load?: (since: number) => Promise<{ calls: Call[]; source: SourceInfo }>;
+  load?: (since: number | "all") => Promise<{ calls: Call[]; source: SourceInfo }>;
   settings?: () => Promise<{ raw: Record<string, unknown>; from: "cli" | "file" | "none" }>;
   now?: () => number;
 }
@@ -54,9 +55,12 @@ export function prefsFile(options: ServerOptions = {}): string {
 const ok = {
   dim: (v: unknown) => (DIMS as readonly unknown[]).includes(v),
   metric: (v: unknown) => ["total", "io", "calls", "cost"].includes(v as string),
-  sortWin: (v: unknown) => (WINDOWS as readonly unknown[]).includes(v),
-  trendRange: (v: unknown) => ["24h", "7d", "30d", "month"].includes(v as string),
+  sortWin: (v: unknown) => ([...WINDOWS, "range"] as readonly unknown[]).includes(v),
+  range: (v: unknown) => (RANGE_PRESETS as readonly unknown[]).includes(v),
+  rangeFrom: (v: unknown) => typeof v === "string" && /^\d{4}-\d{2}-\d{2}$/.test(v),
+  rangeTo: (v: unknown) => typeof v === "string" && /^\d{4}-\d{2}-\d{2}$/.test(v),
   trendBy: (v: unknown) => ["total", "parts", ...DIMS].includes(v as string),
+  trendCum: (v: unknown) => typeof v === "boolean",
   units: (v: unknown) => ["auto", "zh", "en"].includes(v as string),
 };
 
@@ -82,12 +86,13 @@ export function tableCSV(data: Usage, dim: Dim): string {
   const rows = data.dimensions[dim] || [];
   const head = ["window", "level", "id", "name", "parent", "calls", "errors", "total_tokens", "input", "output", "cache_read", "cache_write", "cost_usd", "unpriced"];
   const out = [head.join(",")];
-  for (const w of WINDOWS) {
+  const label = (w: string) => (w === "range" ? `${data.range.fromDay}..${data.range.toDay}` : w);
+  for (const w of [...WINDOWS, "range"] as const) {
     for (const r of rows) {
       const line = (level: string, x: (typeof rows)[number], parent: string) => {
         const t = x.windows[w];
         if (!t.calls && !totalTokens(t)) return;
-        out.push([w, level, x.id, x.label, parent, t.calls, t.errors, totalTokens(t), t.input, t.output, t.cacheRead, t.cacheWrite, t.cost.toFixed(6), t.unpriced].map(csvCell).join(","));
+        out.push([label(w), level, x.id, x.label, parent, t.calls, t.errors, totalTokens(t), t.input, t.output, t.cacheRead, t.cacheWrite, t.cost.toFixed(6), t.unpriced].map(csvCell).join(","));
       };
       line(dim, r, "");
       for (const c of r.children || []) line("child", c, r.id);
@@ -194,17 +199,49 @@ const TYPES: Record<string, string> = {
   ".json": "application/json",
 };
 
-// Theme changes keep reaching the page after the launcher navigated away:
-// Magpie's window still posts them to this frame.
+// The page's side of Magpie's bridge after the launcher navigated away: the
+// window keeps posting theme changes to this frame, and still answers the
+// calls a page may make — image.copy and image.save put a PNG on the
+// clipboard or in Downloads, which a sandboxed frame can't do itself. The
+// message shape is the one Magpie's own _magpie/bridge.js uses.
 const BRIDGE = `(() => {
   const themed = [];
+  const waiting = new Map();
+  let next = 1;
+  const inFrame = parent !== window;
+  function call(method, params) {
+    if (!inFrame) return Promise.reject(new Error("not in Magpie"));
+    const id = ++next;
+    return new Promise((resolve, reject) => {
+      waiting.set(id, { resolve, reject });
+      parent.postMessage({ magpie: 1, id, method, params }, "*");
+      setTimeout(() => {
+        if (waiting.delete(id)) reject(new Error("Magpie did not answer"));
+      }, 8000);
+    });
+  }
   addEventListener("message", (e) => {
     const m = e.data;
-    if (!m || m.magpie !== 1 || e.source !== parent || m.event !== "theme") return;
-    for (const fn of themed) { try { fn(m.data); } catch {} }
+    if (!m || m.magpie !== 1 || e.source !== parent) return;
+    if (m.event === "theme") {
+      for (const fn of themed) { try { fn(m.data); } catch {} }
+      return;
+    }
+    const w = waiting.get(m.id);
+    if (!w) return;
+    waiting.delete(m.id);
+    if (m.error) w.reject(new Error(m.error));
+    else w.resolve(m.result);
   });
-  window.magpie = { onTheme(fn) { themed.push(fn); } };
-  if (parent !== window) parent.postMessage({ magpie: 1, id: 1, method: "hello" }, "*");
+  window.magpie = {
+    inFrame,
+    onTheme(fn) { themed.push(fn); },
+    image: {
+      copy: (png) => call("image.copy", { png }),
+      save: (png, name) => call("image.save", { png, name }),
+    },
+  };
+  if (inFrame) parent.postMessage({ magpie: 1, id: 1, method: "hello" }, "*");
 })();`;
 
 let cachedBuild = "";
@@ -249,44 +286,57 @@ export async function startServer(options: ServerOptions = {}): Promise<Started>
   const requestedPort = Number.isInteger(wanted) && wanted >= 0 && wanted < 65536 ? wanted : 3517;
   const token = randomBytes(24).toString("base64url");
   const dir = options.uiDir || uiDir();
-  const load = options.load || ((since: number) => loadCalls(since, options));
+  const load = options.load || ((since: number | "all") => loadCalls(since, options));
   const settings = options.settings || (() => readMagpieSettings(options));
   const clock = options.now || (() => Date.now());
   const prefsPath = prefsFile(options);
   let boundPort = requestedPort;
-  let cache: { at: number; data: Usage | null; pending: Promise<Usage> | null; error: string } = { at: 0, data: null, pending: null, error: "" };
+  // The calls are read once per refresh for the widest span asked lately;
+  // each range's answer is aggregated from them and cached apart.
+  let firstDay: string | undefined;
+  const cache = new Map<string, { at: number; data: Usage | null; pending: Promise<Usage> | null; error: string }>();
+  const keyOf = (spec: RangeSpec) => (spec.preset === "custom" ? `custom:${spec.from}:${spec.to}` : spec.preset);
 
-  async function refresh(): Promise<Usage> {
-    if (cache.pending) return cache.pending;
+  async function refresh(spec: RangeSpec): Promise<Usage> {
+    const k = keyOf(spec);
+    const hit = cache.get(k) ?? { at: 0, data: null, pending: null, error: "" };
+    if (hit.pending) return hit.pending;
     const pending = (async () => {
-      const s = await settings();
-      const display = resolveDisplay(s.raw as never, options, s.from);
+      const st = await settings();
+      const display = resolveDisplay(st.raw as never, options, st.from);
       const now = clock();
-      const got = await load(earliestStart(now, display.timeZone));
-      const data = aggregate(got.calls, { now, timeZone: display.timeZone });
+      const since = spec.preset === "all" ? ("all" as const) : earliestStart(now, display.timeZone, spec, firstDay);
+      const got = await load(since);
+      // "all" reads every call, so it learns the ledger's first day itself
+      const data = aggregate(got.calls, { now, timeZone: display.timeZone, range: spec, firstDay: spec.preset === "all" ? undefined : firstDay });
+      if (spec.preset === "all" && data.firstDay) firstDay = data.firstDay;
       return { ...data, source: got.source, display, version: VERSION } as Usage;
     })()
       .then((data) => {
-        cache = { at: Date.now(), data, pending: null, error: "" };
+        cache.set(k, { at: Date.now(), data, pending: null, error: "" });
         return data;
       })
       .catch((e: Error) => {
-        cache = { ...cache, pending: null, error: e?.message || String(e) };
-        if (cache.data) return cache.data;
+        const cur = cache.get(k) ?? hit;
+        cache.set(k, { ...cur, pending: null, error: e?.message || String(e) });
+        if (cur.data) return cur.data;
         throw e;
       });
-    cache.pending = pending;
+    cache.set(k, { ...hit, pending });
+    // keep the cache small: the last few ranges
+    if (cache.size > 12) cache.delete(cache.keys().next().value as string);
     return pending;
   }
 
-  async function data(fresh: boolean): Promise<Usage> {
-    if (!fresh && cache.data) {
-      const stale = Date.now() - cache.at >= CACHE_MS;
-      if (stale) void refresh().catch(() => {});
-      return { ...cache.data, stale, refreshError: cache.error };
+  async function data(spec: RangeSpec, fresh: boolean): Promise<Usage> {
+    const hit = cache.get(keyOf(spec));
+    if (!fresh && hit?.data) {
+      const stale = Date.now() - hit.at >= CACHE_MS;
+      if (stale) void refresh(spec).catch(() => {});
+      return { ...hit.data, stale, refreshError: hit.error };
     }
-    const d = await refresh();
-    return { ...d, stale: false, refreshError: cache.error };
+    const d = await refresh(spec);
+    return { ...d, stale: false, refreshError: cache.get(keyOf(spec))?.error || "" };
   }
 
   async function readPrefs(): Promise<Prefs> {
@@ -358,7 +408,8 @@ export async function startServer(options: ServerOptions = {}): Promise<Started>
         if (!originOK(req, boundPort)) return json(res, 403, { error: "invalid origin" });
         const given = req.headers["x-key-usage-token"] || url.searchParams.get("token");
         if (given !== token) return json(res, 401, { error: "missing or invalid token" });
-        if (url.pathname === "/api/usage") return json(res, 200, await data(url.searchParams.get("fresh") === "1"));
+        const spec = parseRange({ range: url.searchParams.get("range"), from: url.searchParams.get("from"), to: url.searchParams.get("to") });
+        if (url.pathname === "/api/usage") return json(res, 200, await data(spec, url.searchParams.get("fresh") === "1"));
         if (url.pathname === "/api/prefs") {
           if (req.method === "PUT") {
             let body: unknown;
@@ -374,7 +425,7 @@ export async function startServer(options: ServerOptions = {}): Promise<Started>
         if (url.pathname === "/api/export.csv") {
           const q = url.searchParams.get("dim") as Dim;
           const dim: Dim = (DIMS as readonly string[]).includes(q) ? q : "key";
-          const body = tableCSV(await data(false), dim);
+          const body = tableCSV(await data(spec, false), dim);
           res.writeHead(200, {
             "Content-Type": "text/csv; charset=utf-8",
             "Content-Disposition": `attachment; filename="magpie-key-usage-${dim}-${new Date().toISOString().slice(0, 10)}.csv"`,
@@ -458,7 +509,7 @@ export async function startServer(options: ServerOptions = {}): Promise<Started>
   if (!server) throw new Error(`port ${requestedPort} is in use by something else; set this plugin's "port" option`);
   const addr = server.address();
   boundPort = typeof addr === "object" && addr ? addr.port : requestedPort;
-  if (!options.load) void refresh().catch(() => {});
+  if (!options.load) void refresh({ preset: "30d" }).catch(() => {});
   const s = server;
   return { port: boundPort, token, close: () => stop(s) };
 }

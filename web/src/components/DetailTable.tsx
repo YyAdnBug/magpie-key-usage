@@ -1,5 +1,9 @@
+// The table: every gateway key (or model, upstream account, agent) with
+// today, the last 7 days, this month and the picked range side by side; the
+// range's column says how it moved against the span before. Rows expand
+// into their second level.
 import { Fragment, useState } from "react";
-import { ChevronRight, ArrowDown } from "lucide-react";
+import { ArrowDown, ChevronRight } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader } from "@/components/ui/card";
@@ -9,22 +13,25 @@ import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { Spark } from "@/charts/Spark";
 import { useCtx } from "@/lib/context";
-import { filterRows, rowLabel, sortRows, sparkValues } from "@/lib/model";
+import { delta, deltaText, filterRows, liveRows, prevName, rangeName, rowLabel, sortRows, sparkValues } from "@/lib/model";
 import { cn } from "@/lib/utils";
 import { compact, full, money } from "@shared/format";
 import { metricOf, totalTokens } from "@shared/metrics";
-import { DIMS, WINDOWS, type Dim, type Row, type Totals, type Win } from "@shared/types";
+import { DIMS, WINDOWS, type Dim, type Row, type Totals, type WinKey } from "@shared/types";
+
+const COLS: WinKey[] = ["range", ...WINDOWS];
 
 export function DetailTable() {
   const { u, w, metric, prefs, setPrefs, color } = useCtx();
   const dim: Dim = prefs.dim ?? "key";
-  const sortWin: Win = prefs.sortWin ?? "month";
+  const sortWin: WinKey = prefs.sortWin ?? "range";
   const [open, setOpen] = useState<Set<string>>(new Set());
   const [all, setAll] = useState(false);
   const [q, setQ] = useState("");
-  const rows = sortRows(filterRows(u.dimensions[dim], q), metric, sortWin);
-  const max = Object.fromEntries(WINDOWS.map((win) => [win, Math.max(0, ...rows.map((r) => metricOf(r.windows[win], metric)))])) as Record<Win, number>;
+  const rows = sortRows(filterRows(liveRows(u.dimensions[dim]), q), metric, sortWin);
+  const max = Object.fromEntries(COLS.map((c) => [c, Math.max(0, ...rows.map((r) => metricOf(r.windows[c], metric)))])) as Record<WinKey, number>;
   const tabs: Record<Dim, string> = { key: w.byKey, model: w.byModel, upstream: w.byUpstream, agent: w.byAgent };
+  const head = (c: WinKey) => (c === "range" ? rangeName(u, w) : w[c]);
 
   const toggle = (id: string) => {
     const next = new Set(all ? rows.map((r) => r.id) : open);
@@ -35,9 +42,17 @@ export function DetailTable() {
   };
 
   return (
-    <Card className="gap-3">
+    <Card className="gap-2">
       <CardHeader className="flex flex-wrap items-center gap-2">
-        <Tabs value={dim} onValueChange={(v) => { setOpen(new Set()); setAll(false); setPrefs({ dim: v as Dim }); }} className="mr-auto">
+        <Tabs
+          value={dim}
+          onValueChange={(v) => {
+            setOpen(new Set());
+            setAll(false);
+            setPrefs({ dim: v as Dim });
+          }}
+          className="mr-auto"
+        >
           <TabsList>
             {DIMS.map((d) => (
               <TabsTrigger key={d} value={d}>
@@ -46,75 +61,82 @@ export function DetailTable() {
             ))}
           </TabsList>
         </Tabs>
-        <Input value={q} onChange={(e) => setQ(e.target.value)} placeholder={w.search} className="h-8 w-44" />
-        <Button variant="ghost" size="sm" onClick={() => { setAll(!all); setOpen(new Set()); }}>
+        <Input value={q} onChange={(e) => setQ(e.target.value)} placeholder={w.search} className="w-40" />
+        <Button
+          variant="ghost"
+          size="sm"
+          onClick={() => {
+            setAll(!all);
+            setOpen(new Set());
+          }}
+        >
           {all ? w.collapse : w.expand}
         </Button>
       </CardHeader>
       <CardContent>
-        {dim === "key" && <p className="mb-2 text-xs text-muted-foreground">{w.keyNote}</p>}
+        {dim === "key" && <p className="mb-1.5 text-[11px] text-muted-foreground">{w.keyNote}</p>}
         <Table className="table-fixed">
           <TableHeader>
             <TableRow>
-              <TableHead className="w-[30%]">{w.name}</TableHead>
-              {WINDOWS.map((win) => (
-                <TableHead key={win}>
-                  <button type="button" onClick={() => setPrefs({ sortWin: win })} className={cn("inline-flex items-center gap-1", sortWin === win && "font-semibold text-foreground")}>
-                    {w[win]}
-                    {sortWin === win && <ArrowDown className="size-3" />}
+              <TableHead className="w-[26%]">{w.name}</TableHead>
+              {COLS.map((c) => (
+                <TableHead key={c} className={cn(c === "range" && "bg-primary/5")}>
+                  <button type="button" onClick={() => setPrefs({ sortWin: c })} className={cn("inline-flex max-w-full items-center gap-1 truncate", sortWin === c && "font-semibold text-foreground")}>
+                    <span className="truncate">{head(c)}</span>
+                    {sortWin === c && <ArrowDown className="size-3 shrink-0" />}
                   </button>
                 </TableHead>
               ))}
-              <TableHead className="hidden w-[104px] md:table-cell">{w.last14}</TableHead>
+              <TableHead className="hidden w-[92px] md:table-cell">{w.last14}</TableHead>
             </TableRow>
           </TableHeader>
           <TableBody>
             {rows.map((r) => {
               const isOpen = all || open.has(r.id) || Boolean(r.forcedOpen);
-              const kids = sortRows(r.children ?? [], metric, sortWin);
-              const kmax = Object.fromEntries(WINDOWS.map((win) => [win, Math.max(0, ...kids.map((c) => metricOf(c.windows[win], metric)))])) as Record<Win, number>;
+              const kids = sortRows(liveRows(r.children ?? []), metric, sortWin);
+              const kmax = Object.fromEntries(COLS.map((c) => [c, Math.max(0, ...kids.map((k) => metricOf(k.windows[c], metric)))])) as Record<WinKey, number>;
               const l = rowLabel(r, w);
               return (
                 <Fragment key={r.id}>
                   <TableRow className="cursor-pointer" onClick={() => kids.length && toggle(r.id)}>
                     <TableCell>
                       <div className="flex min-w-0 items-center gap-1.5">
-                        <ChevronRight className={cn("size-3.5 shrink-0 text-muted-foreground transition-transform", isOpen && "rotate-90", !kids.length && "invisible")} />
+                        <ChevronRight className={cn("size-3 shrink-0 text-muted-foreground transition-transform", isOpen && "rotate-90", !kids.length && "invisible")} />
                         <i className="h-2 w-2 shrink-0 rounded-full" style={{ background: color(dim, r.id) }} />
                         <div className="min-w-0" title={`${l.name}${l.sub ? `\n${l.sub}` : ""}`}>
-                          <div className="truncate">{l.name}</div>
-                          {l.sub && <div className="truncate text-[11px] text-muted-foreground">{l.sub}</div>}
+                          <div className="truncate text-[13px]">{l.name}</div>
+                          {l.sub && <div className="truncate text-[10.5px] text-muted-foreground">{l.sub}</div>}
                         </div>
                         {kids.length > 0 && (
-                          <Badge variant="outline" className="h-4 px-1.5 text-[10px]">
+                          <Badge variant="outline" className="h-4 px-1 text-[10px]">
                             {kids.length}
                           </Badge>
                         )}
                       </div>
                     </TableCell>
-                    {WINDOWS.map((win) => (
-                      <TableCell key={win}>
-                        <Cell t={r.windows[win]} max={max[win]} />
+                    {COLS.map((c) => (
+                      <TableCell key={c} className={cn(c === "range" && "bg-primary/5")}>
+                        <Cell t={r.windows[c]} max={max[c]} prev={c === "range" && u.range.prev ? r.prev : undefined} />
                       </TableCell>
                     ))}
                     <TableCell className="hidden md:table-cell">
-                      <Spark values={sparkValues(u, dim, r.id, metric)} color={color(dim, r.id)} className="w-full" height={26} />
+                      <Spark values={sparkValues(u, dim, r.id, metric)} color={color(dim, r.id)} className="w-full" height={22} />
                     </TableCell>
                   </TableRow>
                   {isOpen &&
-                    kids.map((c) => {
-                      const cl = rowLabel(c as Row, w);
+                    kids.map((k) => {
+                      const kl = rowLabel(k as Row, w);
                       return (
-                        <TableRow key={`${r.id}/${c.id}`} className="bg-muted/40 hover:bg-muted/60">
-                          <TableCell className="pl-9">
-                            <div className="min-w-0" title={`${cl.name}${cl.sub ? `\n${cl.sub}` : ""}`}>
-                              <div className="truncate font-mono text-xs">{cl.name}</div>
-                              {cl.sub && <div className="truncate text-[11px] text-muted-foreground">{cl.sub}</div>}
+                        <TableRow key={`${r.id}/${k.id}`} className="bg-muted/40 hover:bg-muted/60">
+                          <TableCell className="pl-8">
+                            <div className="min-w-0" title={`${kl.name}${kl.sub ? `\n${kl.sub}` : ""}`}>
+                              <div className="truncate font-mono text-[11.5px]">{kl.name}</div>
+                              {kl.sub && <div className="truncate text-[10.5px] text-muted-foreground">{kl.sub}</div>}
                             </div>
                           </TableCell>
-                          {WINDOWS.map((win) => (
-                            <TableCell key={win}>
-                              <Cell t={c.windows[win]} max={kmax[win]} small />
+                          {COLS.map((c) => (
+                            <TableCell key={c} className={cn(c === "range" && "bg-primary/5")}>
+                              <Cell t={k.windows[c]} max={kmax[c]} small prev={c === "range" && u.range.prev ? k.prev : undefined} />
                             </TableCell>
                           ))}
                           <TableCell className="hidden md:table-cell" />
@@ -126,27 +148,31 @@ export function DetailTable() {
             })}
           </TableBody>
         </Table>
-        {!rows.length && <p className="py-6 text-center text-sm text-muted-foreground">{u.dimensions[dim].length ? w.noMatch : w.empty}</p>}
+        {!rows.length && <p className="py-6 text-center text-xs text-muted-foreground">{u.dimensions[dim].length ? w.noMatch : w.empty}</p>}
       </CardContent>
     </Card>
   );
 }
 
-function Cell({ t, max, small }: { t: Totals; max: number; small?: boolean }) {
-  const { w, f, metric, F } = useCtx();
+function Cell({ t, max, small, prev }: { t: Totals; max: number; small?: boolean; prev?: Totals }) {
+  const { u, w, f, metric, F } = useCtx();
   const v = metricOf(t, metric);
+  const d = prev ? delta(v, metricOf(prev, metric)) : null;
   if (!v && !t.calls) return <span className="text-muted-foreground">—</span>;
   return (
     <Tooltip>
       <TooltipTrigger asChild>
         <div className="min-w-0">
-          <div className={cn("tabular-nums", small ? "text-xs" : "font-medium")}>{F(v)}</div>
+          <div className={cn("flex items-baseline gap-1 tabular-nums", small ? "text-[11.5px]" : "text-[13px] font-medium")}>
+            <span>{F(v)}</span>
+            {d && d.kind !== "flat" && <span className={cn("text-[10px] font-normal", d.kind === "up" ? "text-up" : d.kind === "down" ? "text-down" : "text-primary")}>{deltaText(d, w)}</span>}
+          </div>
           {!small && (
-            <div className="truncate text-[11px] text-muted-foreground tabular-nums">
+            <div className="truncate text-[10.5px] text-muted-foreground tabular-nums">
               {metric === "calls" ? `${compact(totalTokens(t), f)} · ${money(t.cost, f)}` : metric === "cost" ? `${compact(totalTokens(t), f)} · ${w.calls(t.calls)}` : `${w.calls(t.calls)} · ${money(t.cost, f)}`}
             </div>
           )}
-          <div className="mt-1 h-[3px] overflow-hidden rounded-full bg-primary/15">
+          <div className="mt-0.5 h-[3px] overflow-hidden rounded-full bg-primary/15">
             <i className="block h-full rounded-full bg-primary" style={{ width: `${v && max ? Math.max(2, (v / max) * 100) : 0}%` }} />
           </div>
         </div>
@@ -166,6 +192,11 @@ function Cell({ t, max, small }: { t: Totals; max: number; small?: boolean }) {
           {t.errors ? ` · ${w.errors(t.errors)}` : ""} · {money(t.cost, f)}
           {t.unpriced ? ` (${w.unpriced(t.unpriced)})` : ""}
         </div>
+        {prev && (
+          <div className="text-muted-foreground">
+            {prevName(u, w)}: {F(metricOf(prev, metric))}
+          </div>
+        )}
       </TooltipContent>
     </Tooltip>
   );

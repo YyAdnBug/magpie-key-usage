@@ -1,15 +1,15 @@
 // The page's derived numbers, with no React: comparisons, the month's
-// forecast, chart series, the share donut and the insights. Tested directly.
+// forecast, the trend chart over the picked range, the share donut and the
+// insights. Tested directly.
 import { cacheHitRate, metricOf, seriesOf } from "@shared/metrics";
 import { compact, money, pct, type Fmt } from "@shared/format";
-import type { Dim, Metric, Row, Series, Totals, Usage, Win } from "@shared/types";
+import type { Dim, Metric, RangePreset, Row, Series, Usage, WinKey } from "@shared/types";
 import { md } from "@shared/zone";
 import type { Words } from "./i18n";
 
 const DAY = 86_400_000;
 const HOUR = 3_600_000;
 
-export type Range = "24h" | "7d" | "30d" | "month";
 export type SplitBy = "total" | "parts" | Dim;
 
 // ---- numbers ---------------------------------------------------------------
@@ -53,6 +53,30 @@ export function monthForecast(u: Usage, m: Metric) {
   return { sofar, value: (sofar * (end - start)) / elapsed, thin: elapsed < 3 * DAY };
 }
 
+// ---- the picked range, in words --------------------------------------------
+
+export function rangeName(u: Usage, w: Words): string {
+  const r = u.range;
+  if (r.preset === "custom") return r.fromDay === r.toDay ? md(r.fromDay) : `${md(r.fromDay)} – ${md(r.toDay)}`;
+  return w[`p_${r.preset}` as const];
+}
+
+export function rangeSpan(u: Usage): string {
+  const r = u.range;
+  return r.fromDay === r.toDay ? r.fromDay : `${r.fromDay} – ${r.toDay}`;
+}
+
+export function prevName(u: Usage, w: Words): string {
+  const p = u.range.prev;
+  if (!p) return "";
+  const map: Partial<Record<RangePreset, string>> = { today: w.vsToday, yesterday: w.vsDayBefore, month: w.vsMonth, lastMonth: w.vsMonthBefore };
+  return map[u.range.preset] ?? `${w.vsBefore} (${p.fromDay === p.toDay ? md(p.fromDay) : `${md(p.fromDay)} – ${md(p.toDay)}`})`;
+}
+
+export function winName(win: WinKey, u: Usage, w: Words): string {
+  return win === "range" ? rangeName(u, w) : w[win];
+}
+
 // ---- labels ----------------------------------------------------------------
 
 export function rowLabel(row: Pick<Row, "kind" | "label" | "id" | "sub">, w: Words): { name: string; sub: string } {
@@ -64,8 +88,7 @@ export function rowLabel(row: Pick<Row, "kind" | "label" | "id" | "sub">, w: Wor
   return { name: row.label, sub: row.sub || "" };
 }
 
-// A series id's name: from the table's rows, or from the id itself (a key
-// or model used last month only has no row this month).
+// A series id's name: from the table's rows, or from the id itself.
 export function labelOf(u: Usage, dim: Dim, id: string, w: Words): string {
   const row = u.dimensions[dim]?.find((r) => r.id === id);
   if (row) return rowLabel(row, w).name;
@@ -93,10 +116,17 @@ export function filterRows(rows: Row[], query: string): (Row & { forcedOpen?: bo
   return out;
 }
 
-export function sortRows<T extends Row>(rows: T[], m: Metric, win: Win): T[] {
+// Rows with nothing in any window shown are left out (a key used only in
+// the span before the range).
+export function liveRows<T extends Row>(rows: T[]): T[] {
+  return rows.filter((r) => r.windows.range.calls || r.windows.month.calls || r.windows.week.calls || metricOf(r.windows.range, "total") || metricOf(r.windows.month, "total"));
+}
+
+export function sortRows<T extends Row>(rows: T[], m: Metric, win: WinKey): T[] {
   return [...rows].sort(
     (a, b) =>
       metricOf(b.windows[win], m) - metricOf(a.windows[win], m) ||
+      metricOf(b.windows.range, m) - metricOf(a.windows.range, m) ||
       metricOf(b.windows.month, m) - metricOf(a.windows.month, m) ||
       a.label.localeCompare(b.label),
   );
@@ -133,31 +163,6 @@ const sum = (a: (number | null)[], from = 0, to = a.length) => {
 
 const PARTS = ["cacheRead", "input", "output", "cacheWrite"] as const;
 
-// The parts of the total stacked: what the total is made of.
-function partSeries(s: Series, from: number, to: number, w: Words): ModelSeries[] {
-  return PARTS.map((p) => {
-    const values = s[p].slice(from, to);
-    return { id: p, name: w[p], values, total: sum(values), role: "part" as const };
-  }).filter((x) => x.total > 0);
-}
-
-// The `top` biggest series of a map over [from, to), and the rest as one.
-export function topSeries(u: Usage, map: Record<string, Series>, dim: Dim, m: Metric, from: number, to: number, top: number, w: Words): ModelSeries[] {
-  const all = Object.entries(map || {}).map(([id, s]) => {
-    const values = seriesOf(s, m).slice(from, to);
-    return { id, values, total: sum(values) };
-  });
-  const live = all.filter((s) => s.total > 0).sort((a, b) => b.total - a.total);
-  const out: ModelSeries[] = live.slice(0, top).map((s) => ({ ...s, name: labelOf(u, dim, s.id, w) }));
-  const rest = live.slice(top);
-  if (rest.length) {
-    const values = new Array<number>(to - from).fill(0);
-    for (const s of rest) s.values.forEach((v, i) => (values[i] += v));
-    out.push({ id: "__other", name: `${w.other} (${rest.length})`, values, total: sum(values), other: true });
-  }
-  return out;
-}
-
 export function cumulative(values: (number | null)[], upto?: number): (number | null)[] {
   let acc = 0;
   return values.map((v, i) => {
@@ -167,155 +172,105 @@ export function cumulative(values: (number | null)[], upto?: number): (number | 
   });
 }
 
-function bucket(m: TrendModel, b: number): TrendModel {
-  const n = Math.ceil(m.labels.length / b);
-  return {
-    ...m,
-    labels: Array.from({ length: n }, (_, i) => {
-      const a = m.labels[i * b];
-      const z = m.labels[Math.min(m.labels.length, (i + 1) * b) - 1];
-      return `${a.split("–")[0]} – ${z.slice(z.lastIndexOf(" ") + 1).split("–")[0].replace(":00", ":59")}`;
-    }),
-    ticks: m.ticks.map((t) => ({ i: Math.floor(t.i / b), text: t.text })),
-    markers: m.markers.map((k) => ({ ...k, i: Math.floor(k.i / b) })),
-    series: m.series.map((s) => ({
-      ...s,
-      values: Array.from({ length: n }, (_, i) => {
-        const part = s.values.slice(i * b, (i + 1) * b);
-        return part.every((v) => v == null) ? null : part.reduce<number>((x, v) => x + (v || 0), 0);
-      }),
-    })),
-  };
-}
-
-// The hour labels, read in the reader's zone: the series start at the
-// zone's midnight, so the hour of point i is i mod 24 — except across a
-// DST switch, which the label tolerates.
-function hourLabel(startIso: string, i: number, zone: string) {
-  const d = new Date(Date.parse(startIso) + i * HOUR);
-  const p = new Intl.DateTimeFormat("en-US", { timeZone: zone, hourCycle: "h23", month: "numeric", day: "numeric", hour: "2-digit" }).formatToParts(d);
-  const get = (t: string) => p.find((x) => x.type === t)?.value ?? "";
-  return { m: get("month"), d: get("day"), h: get("hour") };
-}
-
-export function trendModel(u: Usage, o: { range: Range; by: SplitBy; metric: Metric; w: Words; budget?: { tokens?: number; cost?: number }; top?: number }): TrendModel {
-  const { range, by, w } = o;
-  // the token parts only add up for token metrics
-  const metric = o.metric;
-  const parts = by === "parts" && (metric === "total" || metric === "io");
-  const top = o.top ?? 6;
-  const now = Date.parse(u.now);
-  const out: TrendModel = { labels: [], ticks: [], series: [], guides: [], markers: [], stacked: parts, keepOrder: false };
-  const partList = (s: Series, from: number, to: number) =>
-    metric === "io" ? partSeries(s, from, to, w).filter((x) => x.id === "input" || x.id === "output") : partSeries(s, from, to, w);
-
-  if (range === "24h" || range === "7d") {
-    const H = u.hourly;
-    const nowIdx = Math.floor((now - Date.parse(H.start)) / HOUR);
-    const from = range === "24h" ? H.todayIndex : 0;
-    const to = range === "24h" ? Math.min(H.hours, H.todayIndex + 24) : H.hours;
-    for (let i = from; i < to; i += 1) {
-      const { m, d, h } = hourLabel(H.start, i, u.timeZone);
-      out.labels.push(range === "24h" ? `${h}:00–${h}:59` : `${m}/${d} ${h}:00`);
-      if (range === "24h" ? Number(h) % 3 === 0 : h === "00") out.ticks.push({ i: i - from, text: range === "24h" ? `${h}:00` : `${m}/${d}` });
-    }
-    const cut = (vals: (number | null)[]) => vals.map((v, i) => (from + i > nowIdx ? null : v));
-    if (parts) {
-      out.series = partList(H.total, from, to).map((s) => ({ ...s, values: cut(s.values) }));
-    } else if (by === "total" || by === "parts") {
-      const vals = seriesOf(H.total, metric).slice(from, to);
-      out.series.push({ id: "total", name: range === "24h" ? w.today : w.total, values: cut(vals), area: true, total: sum(vals), role: "total" });
-      if (range === "24h" && from >= 24) {
-        const y = seriesOf(H.total, metric).slice(from - 24, from);
-        out.series.push({ id: "yesterday", name: w.yesterday, values: y, dashed: true, total: sum(y), role: "prev" });
-      }
-    } else {
-      out.series = topSeries(u, H[by], by, metric, from, to, top, w).map((s) => ({ ...s, values: cut(s.values) }));
-    }
-    if (range === "7d") out.markers.push({ i: H.todayIndex, text: w.today });
-    if (range === "7d" && by !== "total") return bucket(out, 3);
-    return out;
+// The `top` biggest series of a map, and the rest as one.
+export function topSeries(u: Usage, map: Record<string, Series>, dim: Dim, m: Metric, top: number, w: Words): ModelSeries[] {
+  const all = Object.entries(map || {}).map(([id, s]) => {
+    const values = seriesOf(s, m);
+    return { id, values, total: sum(values) };
+  });
+  const live = all.filter((s) => s.total > 0).sort((a, b) => b.total - a.total);
+  const out: ModelSeries[] = live.slice(0, top).map((s) => ({ ...s, name: labelOf(u, dim, s.id, w) }));
+  const rest = live.slice(top);
+  if (rest.length) {
+    const values = new Array<number>(u.range.buckets.length).fill(0);
+    for (const s of rest) s.values.forEach((v, i) => (values[i] += v));
+    out.push({ id: "__other", name: `${w.other} (${rest.length})`, values, total: sum(values), other: true });
   }
-
-  const D = u.daily;
-  const last = D.days.length - 1;
-  if (range === "30d") {
-    const from = Math.max(0, D.days.indexOf(u.startDays.days30));
-    const to = D.days.length;
-    for (let i = from; i < to; i += 1) {
-      out.labels.push(D.days[i]);
-      out.ticks.push({ i: i - from, text: md(D.days[i]) });
-    }
-    if (parts) out.series = partList(D.total, from, to);
-    else if (by === "total" || by === "parts") {
-      const vals = seriesOf(D.total, metric).slice(from, to);
-      out.series.push({ id: "total", name: w.total, values: vals, area: true, total: sum(vals), role: "total" });
-      out.series.push({
-        id: "avg7",
-        name: w.avg7,
-        values: vals.map((_, i) => sum(vals, Math.max(0, i - 6), i + 1) / (i + 1 - Math.max(0, i - 6))),
-        dashed: true,
-        role: "avg",
-      });
-    } else out.series = topSeries(u, D[by], by, metric, from, to, top, w);
-    const mi = D.days.indexOf(u.startDays.month) - from;
-    if (mi > 0) out.markers.push({ i: mi, text: md(u.startDays.month) });
-    return out;
-  }
-
-  // the month, cumulative, by day of the month
-  const len = u.monthDays;
-  const from = D.days.indexOf(u.startDays.month);
-  const upto = last - from;
-  const [yy, mm] = u.startDays.month.split("-").map(Number);
-  for (let i = 0; i < len; i += 1) {
-    out.labels.push(`${mm}/${i + 1}`);
-    if (i === 0 || (i + 1) % 5 === 0 || i === len - 1) out.ticks.push({ i, text: `${mm}/${i + 1}` });
-  }
-  void yy;
-  const pad = (a: number[]) => a.concat(new Array(Math.max(0, len - a.length)).fill(0)).slice(0, len);
-  if (parts) {
-    out.series = partList(D.total, from, from + len).map((s) => {
-      const c = cumulative(pad(s.values as number[]), upto);
-      return { ...s, values: c, total: c[upto] ?? 0 };
-    });
-  } else if (by === "total" || by === "parts") {
-    const cum = cumulative(pad(seriesOf(D.total, metric).slice(from, from + len)), upto);
-    out.series.push({ id: "total", name: w.thisMonth, values: cum, area: true, total: cum[upto] ?? 0, role: "total" });
-    const pFrom = D.days.indexOf(u.startDays.prevMonth);
-    if (pFrom >= 0) {
-      const pc = cumulative(seriesOf(D.total, metric).slice(pFrom, from)).slice(0, len);
-      out.series.push({ id: "last", name: w.lastMonth, values: pad(pc as number[]).map((v, i) => (i < pc.length ? v : null)), dashed: true, total: (pc.at(-1) as number) ?? 0, role: "prev" });
-    }
-    const f = monthForecast(u, metric);
-    if (f.value > 0 && upto < len - 1) {
-      const fc = new Array<number | null>(len).fill(null);
-      const base = (cum[upto] as number) || 0;
-      const perDay = (f.value - base) / (len - 1 - upto);
-      for (let i = upto; i < len; i += 1) fc[i] = base + perDay * (i - upto);
-      out.series.push({ id: "forecast", name: w.forecastLine, values: fc, dashed: true, total: f.value, role: "forecast" });
-    }
-    const b = metric === "total" ? o.budget?.tokens : metric === "cost" ? o.budget?.cost : 0;
-    if (b && b > 0) out.guides.push({ id: "budget", name: w.budgetLine, value: b });
-    out.keepOrder = true;
-  } else {
-    out.series = topSeries(u, D[by], by, metric, from, Math.min(D.days.length, from + len), top, w).map((s) => {
-      const c = cumulative(pad(s.values as number[]), upto);
-      return { ...s, values: c, total: c[upto] ?? 0 };
-    });
-  }
-  out.markers.push({ i: upto, text: w.now });
   return out;
 }
 
-// The last `n` days of one row, for a table sparkline.
-export function sparkValues(u: Usage, dim: Dim, id: string, m: Metric, n = 14): number[] {
-  return seriesOf(u.daily[dim]?.[id], m, n).slice(-n);
+// The trend over the picked range: its own points (hours, days or weeks),
+// the span before it dashed beside the total, a moving average over days,
+// and, cumulative, the month's forecast and budget when the range is this
+// month.
+export function trendModel(u: Usage, o: { by: SplitBy; metric: Metric; w: Words; cumulative?: boolean; budget?: { tokens?: number; cost?: number }; top?: number }): TrendModel {
+  const { by, w, metric } = o;
+  const r = u.range;
+  const n = r.buckets.length;
+  const parts = by === "parts" && (metric === "total" || metric === "io");
+  const top = o.top ?? 6;
+  const upto = Math.min(n - 1, r.nowIndex); // the last point that has begun
+  const cut = (vals: (number | null)[]) => vals.map((v, i) => (i > upto ? null : v));
+  const cum = (vals: (number | null)[]) => (o.cumulative ? cumulative(vals, upto) : cut(vals));
+  const out: TrendModel = {
+    labels: r.buckets.map((b) => b.label),
+    ticks: r.buckets.map((b, i) => ({ i, text: b.tick })).filter((t) => t.text),
+    series: [],
+    guides: [],
+    markers: [],
+    stacked: parts,
+    keepOrder: false,
+  };
+
+  if (parts) {
+    const ids = metric === "io" ? (["input", "output"] as const) : PARTS;
+    out.series = ids
+      .map((p) => {
+        const values = cum(r.total[p]);
+        return { id: p, name: w[p], values, total: o.cumulative ? (values[upto] ?? 0) : sum(r.total[p]), role: "part" as const };
+      })
+      .filter((s) => (s.total ?? 0) > 0);
+  } else if (by === "total" || by === "parts") {
+    const vals = seriesOf(r.total, metric);
+    const values = cum(vals);
+    out.series.push({ id: "total", name: rangeName(u, w), values, area: true, total: o.cumulative ? (values[upto] ?? 0) : sum(vals), role: "total" });
+    if (r.prevTotal) {
+      const pv = seriesOf(r.prevTotal, metric);
+      const pvals = o.cumulative ? cumulative(pv) : pv;
+      out.series.push({ id: "prev", name: w.prevSpan, values: pvals, dashed: true, total: sum(pv), role: "prev" });
+    }
+    if (!o.cumulative && r.granularity === "day" && n >= 14) {
+      out.series.push({
+        id: "avg7",
+        name: w.avg7,
+        values: cut(vals.map((_, i) => sum(vals, Math.max(0, i - 6), i + 1) / (i + 1 - Math.max(0, i - 6)))),
+        dashed: true,
+        role: "avg",
+      });
+    }
+    // this month, cumulative: where it ends at the pace so far, and the budget
+    if (o.cumulative && r.preset === "month") {
+      const f = monthForecast(u, metric);
+      if (f.value > 0 && upto < n - 1) {
+        const base = (values[upto] as number) || 0;
+        const per = (f.value - base) / (n - 1 - upto);
+        out.series.push({ id: "forecast", name: w.forecastLine, values: values.map((_, i) => (i < upto ? null : base + per * (i - upto))), dashed: true, total: f.value, role: "forecast" });
+      }
+      const b = metric === "total" ? o.budget?.tokens : metric === "cost" ? o.budget?.cost : 0;
+      if (b && b > 0) out.guides.push({ id: "budget", name: w.budgetLine, value: b });
+    }
+    out.keepOrder = true;
+  } else {
+    out.series = topSeries(u, r.by[by], by, metric, top, w).map((s) => {
+      const values = cum(s.values);
+      return { ...s, values, total: o.cumulative ? (values[upto] ?? 0) : s.total };
+    });
+  }
+  if (r.nowIndex < n && r.nowIndex > 0) out.markers.push({ i: r.nowIndex, text: w.now });
+  return out;
 }
 
-export function shareItems(u: Usage, dim: Dim, win: Win, m: Metric, w: Words, top = 6) {
+// The last 14 days of one row, for a table sparkline (within the range
+// when it is by the day, else the range's own points).
+export function sparkValues(u: Usage, dim: Dim, id: string, m: Metric, n = 14): number[] {
+  const s = u.range.by[dim]?.[id];
+  const vals = seriesOf(s, m, u.range.buckets.length);
+  return vals.slice(-Math.max(n, Math.min(vals.length, 30)));
+}
+
+export function shareItems(u: Usage, dim: Dim, m: Metric, w: Words, top = 6) {
   const rows = (u.dimensions[dim] || [])
-    .map((r) => ({ r, v: metricOf(r.windows[win], m) }))
+    .map((r) => ({ r, v: metricOf(r.windows.range, m) }))
     .filter((x) => x.v > 0)
     .sort((a, b) => b.v - a.v);
   const out = rows.slice(0, top).map(({ r, v }) => {
@@ -327,7 +282,7 @@ export function shareItems(u: Usage, dim: Dim, win: Win, m: Metric, w: Words, to
   return out;
 }
 
-// ---- insights --------------------------------------------------------------
+// ---- insights over the picked range -----------------------------------------
 
 export interface Insight {
   id: string;
@@ -339,56 +294,57 @@ export interface Insight {
 
 export function insights(u: Usage, m: Metric, f: Fmt, w: Words): Insight[] {
   const F = (v: number) => fmtMetric(v, m, f);
+  const r = u.range;
+  const t = u.totals.range;
   const out: Insight[] = [];
-  const topOf = (dim: Dim, win: Win) =>
-    [...(u.dimensions[dim] || [])].filter((r) => metricOf(r.windows[win], m) > 0).sort((a, b) => metricOf(b.windows[win], m) - metricOf(a.windows[win], m))[0];
+  const top = (dim: Dim) => [...(u.dimensions[dim] || [])].filter((x) => metricOf(x.windows.range, m) > 0).sort((a, b) => metricOf(b.windows.range, m) - metricOf(a.windows.range, m))[0];
+  const all = metricOf(t, m);
 
-  const todayTotal = metricOf(u.totals.today, m);
-  const tk = topOf("key", "today");
-  out.push(
-    tk
-      ? { id: "topKey", label: w.topKeyToday, value: rowLabel(tk, w).name, sub: `${F(metricOf(tk.windows.today, m))} · ${pct(metricOf(tk.windows.today, m) / (todayTotal || 1), 0)}` }
-      : { id: "topKey", label: w.topKeyToday, value: w.noData, sub: "" },
-  );
-  const tm = topOf("model", "today");
-  out.push(tm ? { id: "topModel", label: w.topModelToday, value: tm.label, sub: `${tm.sub} · ${F(metricOf(tm.windows.today, m))}` } : { id: "topModel", label: w.topModelToday, value: w.noData, sub: "" });
+  const tk = top("key");
+  out.push(tk ? { id: "topKey", label: w.topKey, value: rowLabel(tk, w).name, sub: `${F(metricOf(tk.windows.range, m))} · ${pct(metricOf(tk.windows.range, m) / (all || 1), 0)}` } : { id: "topKey", label: w.topKey, value: w.noData, sub: "" });
+  const tm = top("model");
+  out.push(tm ? { id: "topModel", label: w.topModel, value: tm.label, sub: `${tm.sub} · ${F(metricOf(tm.windows.range, m))}` } : { id: "topModel", label: w.topModel, value: w.noData, sub: "" });
 
-  let best: { id: string; cur: number; before: number; score: number } | null = null;
-  for (const [id, s] of Object.entries(u.daily.key || {})) {
-    const v = seriesOf(s, m);
-    const n = v.length;
-    const cur = sum(v, n - 7, n);
-    const before = sum(v, n - 14, n - 7);
-    if (!cur) continue;
-    const score = before ? (cur - before) / before : Number.MAX_SAFE_INTEGER - 1 / cur;
-    if (!best || score > best.score) best = { id, cur, before, score };
-  }
-  if (best) {
-    const d = delta(best.cur, best.before);
-    out.push({ id: "growth", label: w.fastest, value: labelOf(u, "key", best.id, w), sub: `${w.fastestSub} · ${deltaText(d, w)}`, tone: d?.kind === "up" ? "up" : d?.kind === "down" ? "down" : undefined });
+  // the key that grew most against the span before the range
+  if (r.prev) {
+    let best: { row: Row; cur: number; before: number; score: number } | null = null;
+    for (const row of u.dimensions.key) {
+      const cur = metricOf(row.windows.range, m);
+      const before = metricOf(row.prev, m);
+      if (!cur) continue;
+      const score = before ? (cur - before) / before : Number.MAX_SAFE_INTEGER - 1 / cur;
+      if (!best || score > best.score) best = { row, cur, before, score };
+    }
+    if (best) {
+      const d = delta(best.cur, best.before);
+      out.push({ id: "growth", label: w.fastest, value: rowLabel(best.row, w).name, sub: `${w.vsBefore} · ${deltaText(d, w)}`, tone: d?.kind === "up" ? "up" : d?.kind === "down" ? "down" : undefined });
+    }
   }
 
-  const mo: Totals = u.totals.month;
-  const hit = cacheHitRate(mo);
-  out.push({ id: "cache", label: `${w.cacheHitRate} · ${w.month}`, value: pct(hit), sub: `${w.cacheRead} ${compact(mo.cacheRead, f)} · ${w.cacheWrite} ${compact(mo.cacheWrite, f)}` });
+  // the busiest point of the range
+  const vals = seriesOf(r.total, m);
+  const bi = vals.indexOf(Math.max(...vals));
+  if (vals[bi] > 0) out.push({ id: "busiest", label: r.granularity === "hour" ? w.busiestHour : r.granularity === "week" ? w.busiestWeek : w.busiestDay, value: r.buckets[bi].label, sub: F(vals[bi]) });
 
-  const wk = u.totals.week;
-  out.push({ id: "errors", label: `${w.errorRate} · ${w.week}`, value: wk.calls ? pct(wk.errors / wk.calls) : "—", sub: `${w.errors(wk.errors)} / ${w.calls(wk.calls)}`, tone: wk.calls && wk.errors / wk.calls > 0.05 ? "down" : undefined });
+  const hit = cacheHitRate(t);
+  out.push({ id: "cache", label: w.cacheHitRate, value: pct(hit), sub: `${w.cacheRead} ${compact(t.cacheRead, f)} · ${w.cacheWrite} ${compact(t.cacheWrite, f)}` });
+  out.push({ id: "errors", label: w.errorRate, value: t.calls ? pct(t.errors / t.calls) : "—", sub: `${w.errors(t.errors)} / ${w.calls(t.calls)}`, tone: t.calls && t.errors / t.calls > 0.05 ? "down" : undefined });
   out.push({
     id: "perCall",
-    label: `${w.perCall} · ${w.week}`,
-    value: wk.calls ? `${compact(metricOf(wk, m === "io" ? "io" : "total") / wk.calls, f)} Token` : "—",
-    sub: wk.calls ? money(wk.cost / wk.calls, f) : "",
+    label: w.perCall,
+    value: t.calls ? `${compact(metricOf(t, m === "io" ? "io" : "total") / t.calls, f)} Token` : "—",
+    sub: t.calls ? money(t.cost / t.calls, f) : "",
   });
 
   const byHour = new Array<number>(24).fill(0);
-  seriesOf(u.heat, m).forEach((v, i) => (byHour[i % 24] += v));
+  seriesOf(r.heat, m).forEach((v, i) => (byHour[i % 24] += v));
   const peak = byHour.indexOf(Math.max(...byHour));
   const peakTotal = sum(byHour);
   const hh = String(peak).padStart(2, "0");
-  out.push({ id: "peak", label: `${w.peak} · ${w.heatSub}`, value: peakTotal ? `${hh}:00–${hh}:59` : "—", sub: peakTotal ? `${pct(byHour[peak] / peakTotal, 0)} · ${F(byHour[peak])}` : "" });
+  out.push({ id: "peak", label: w.peak, value: peakTotal ? `${hh}:00–${hh}:59` : "—", sub: peakTotal ? `${pct(byHour[peak] / peakTotal, 0)} · ${F(byHour[peak])}` : "" });
 
-  const days = Math.max(1, Math.round((Date.parse(u.starts.today) - Date.parse(u.starts.month)) / DAY) + 1);
-  out.push({ id: "avg", label: `${w.dailyAvg} · ${w.month}`, value: F(metricOf(mo, m) / days), sub: w.daysSoFar(days) });
-  return out;
+  // per day over the days of the range that have begun
+  const begun = Math.max(1, Math.min(r.days, Math.ceil((Date.parse(r.until) - Date.parse(r.from)) / DAY)));
+  if (r.days > 1) out.push({ id: "avg", label: w.dailyAvg, value: F(all / begun), sub: w.overDays(begun) });
+  return out.slice(0, 8);
 }

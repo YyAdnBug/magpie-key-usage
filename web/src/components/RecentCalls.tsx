@@ -5,7 +5,7 @@ import { Card, CardAction, CardContent, CardHeader, CardTitle } from "@/componen
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { useCtx } from "@/lib/context";
-import { rowLabel } from "@/lib/model";
+import { rangeName, rowLabel } from "@/lib/model";
 import { cn } from "@/lib/utils";
 import { compact, full, money } from "@shared/format";
 import { totalTokens } from "@shared/metrics";
@@ -16,7 +16,7 @@ export function RecentCalls() {
   const { u, w, f, color } = useCtx();
   const [key, setKey] = useState(ALL);
   const [shown, setShown] = useState(15);
-  const list = u.recent.filter((c) => key === ALL || c.key === key);
+  const list = u.range.recent.filter((c) => key === ALL || c.key === key);
   const zone = u.timeZone;
   const today = new Intl.DateTimeFormat("en-CA", { timeZone: zone }).format(new Date(u.now));
   const when = (iso: string) => {
@@ -27,13 +27,16 @@ export function RecentCalls() {
   };
 
   return (
-    <Card className="gap-3">
+    <Card className="gap-2">
       <CardHeader className="flex items-center gap-2">
-        <CardTitle className="mr-auto">{w.recent}</CardTitle>
+        <CardTitle className="mr-auto">
+          {w.recent}
+          <span className="ml-1.5 text-[11px] font-normal text-muted-foreground">· {rangeName(u, w)}</span>
+        </CardTitle>
         {u.dimensions.key.length > 1 && (
           <CardAction>
             <Select value={key} onValueChange={(v) => { setKey(v); setShown(15); }}>
-              <SelectTrigger size="sm" className="w-[200px]">
+              <SelectTrigger size="sm" className="w-[180px]">
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
@@ -49,7 +52,7 @@ export function RecentCalls() {
         )}
       </CardHeader>
       <CardContent>
-        <Table className="table-fixed text-xs">
+        <Table className="table-fixed text-[11.5px]">
           <TableHeader>
             <TableRow>
               <TableHead className="w-[92px]">{w.time}</TableHead>
@@ -99,7 +102,7 @@ export function RecentCalls() {
             })}
           </TableBody>
         </Table>
-        {!list.length && <p className="py-6 text-center text-sm text-muted-foreground">{w.noData}</p>}
+        {!list.length && <p className="py-6 text-center text-xs text-muted-foreground">{w.noData}</p>}
         {list.length > shown && (
           <Button variant="link" size="sm" className="mt-1 px-0" onClick={() => setShown(shown + 30)}>
             {w.more}

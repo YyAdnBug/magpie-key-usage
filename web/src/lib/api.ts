@@ -3,7 +3,7 @@
 // paths are relative, so they work at 127.0.0.1:<port>/ and behind magpie
 // web's proxy prefix alike.
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { Prefs, Usage } from "@shared/types";
+import type { Prefs, RangeSpec, Usage } from "@shared/types";
 
 const meta = (n: string) => document.querySelector<HTMLMetaElement>(`meta[name="${n}"]`)?.content || "";
 export const TOKEN = meta("key-usage-token");
@@ -13,30 +13,42 @@ function call(path: string, init: RequestInit = {}) {
   return fetch(path, { ...init, cache: "no-store", headers: { "x-key-usage-token": TOKEN, ...(init.headers || {}) } });
 }
 
-export function useUsage() {
+export function rangeQuery(r: RangeSpec | null): string {
+  if (!r) return "";
+  const q = new URLSearchParams({ range: r.preset });
+  if (r.preset === "custom" && r.from && r.to) {
+    q.set("from", r.from);
+    q.set("to", r.to);
+  }
+  return q.toString();
+}
+
+// The data for a range; `null` waits (the saved choice is not read yet).
+export function useUsage(range: RangeSpec | null) {
   const [data, setData] = useState<Usage | null>(null);
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
-  const busy = useRef(false);
+  const seq = useRef(0);
+  const q = rangeQuery(range);
 
   const load = useCallback(async (fresh = false) => {
-    if (busy.current) return;
-    busy.current = true;
+    if (!q) return;
+    const mine = ++seq.current;
     setLoading(true);
     try {
-      const res = await call(`api/usage${fresh ? "?fresh=1" : ""}`);
+      const res = await call(`api/usage?${q}${fresh ? "&fresh=1" : ""}`);
       const body = await res.json();
+      if (mine !== seq.current) return; // a newer range was asked meanwhile
       if (!res.ok) throw new Error(body?.error || `HTTP ${res.status}`);
       setData(body as Usage);
       setError(body.refreshError || "");
       if (body.stale) setTimeout(() => void load(false), 1500);
     } catch (e) {
-      setError((e as Error).message);
+      if (mine === seq.current) setError((e as Error).message);
     } finally {
-      busy.current = false;
-      setLoading(false);
+      if (mine === seq.current) setLoading(false);
     }
-  }, []);
+  }, [q]);
 
   useEffect(() => {
     void load(false);
@@ -65,8 +77,8 @@ export function savePrefs(p: Prefs): void {
   }, 400);
 }
 
-export async function exportCSV(dim: string): Promise<string> {
-  const res = await call(`api/export.csv?dim=${encodeURIComponent(dim)}`);
+export async function exportCSV(dim: string, range: RangeSpec): Promise<string> {
+  const res = await call(`api/export.csv?dim=${encodeURIComponent(dim)}&${rangeQuery(range)}`);
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   return (await res.text()).replace(/^\uFEFF/, "");
 }

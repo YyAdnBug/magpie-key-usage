@@ -21,6 +21,8 @@ describe("time zones", () => {
     expect(dayKey(p.month, TZ)).toBe("2026-12-01");
     expect(dayKey(p.prevMonth, TZ)).toBe("2026-11-01");
     expect(dayKey(earliestStart(NOW, TZ), TZ)).toBe("2026-11-01");
+    // 90 days reach further back, and the span before them further still
+    expect(dayKey(earliestStart(NOW, TZ, { preset: "90d" }), TZ)).toBe("2026-06-08");
   });
 
   test("the same calls counted in UTC and in Tokyo give different todays", () => {
@@ -44,7 +46,7 @@ describe("windows and comparisons", () => {
     expect(r.totals.today.calls).toBe(1);
     expect(r.totals.week.calls).toBe(3);
     expect(r.totals.month.calls).toBe(2);
-    expect(r.calls).toBe(3);
+    expect(r.calls).toBe(4); // the picked range: 30 days by default
   });
 
   test("each window against the same span before it", () => {
@@ -79,12 +81,12 @@ describe("tokens", () => {
   });
 
   test("series keep the four parts apart", () => {
-    const r = aggregate([mk(t(12, 4, 10), { ...heavy })], { now: NOW, timeZone: TZ });
-    const i = r.daily.days.indexOf("2026-12-04");
-    expect(r.daily.total.cacheRead[i]).toBe(10_723_436);
-    expect(r.daily.total.output[i]).toBe(66_537);
-    const h = r.hourly.todayIndex + 10;
-    expect(r.hourly.total.cacheWrite[h]).toBe(343_247);
+    const r = aggregate([mk(t(12, 4, 10), { ...heavy })], { now: NOW, timeZone: TZ, range: { preset: "7d" } });
+    const i = r.range.buckets.findIndex((b) => b.label === "2026-12-04");
+    expect(r.range.total.cacheRead[i]).toBe(10_723_436);
+    expect(r.range.total.output[i]).toBe(66_537);
+    const h = r.cards.hourly.todayIndex + 10;
+    expect(r.cards.hourly.total.cacheWrite[h]).toBe(343_247);
   });
 
   test("tables are ranked by the total, not by input + output", () => {
@@ -140,26 +142,67 @@ describe("groups", () => {
   });
 });
 
-describe("series", () => {
-  test("daily from the start of last month to today, per key", () => {
-    const r = aggregate([mk(t(12, 4), { callerKeyId: "k1" }), mk(t(12, 1)), mk(t(11, 15), { callerKeyId: "k1" })], { now: NOW, timeZone: TZ });
-    expect(r.daily.days[0]).toBe("2026-11-01");
-    expect(r.daily.days.at(-1)).toBe("2026-12-04");
-    expect(r.daily.days).toHaveLength(34);
-    expect(r.daily.key.k1.calls[14]).toBe(1);
-    expect(r.daily.key[NO_KEY].calls[30]).toBe(1);
+describe("the picked range", () => {
+  const calls = [mk(t(12, 4, 10), { callerKeyId: "k1" }), mk(t(12, 1)), mk(t(11, 15), { callerKeyId: "k1" }), mk(t(11, 28, 0)), mk(t(9, 10), { callerKeyId: "old" })];
+
+  test("30 days by the day, per key, with the 30 before", () => {
+    const r = aggregate(calls, { now: NOW, timeZone: TZ, range: { preset: "30d" } });
+    expect(r.range).toMatchObject({ fromDay: "2026-11-05", toDay: "2026-12-04", days: 30, granularity: "day" });
+    expect(r.range.buckets).toHaveLength(30);
+    expect(r.range.buckets[0].label).toBe("2026-11-05");
+    expect(r.range.by.key.k1.calls[10]).toBe(1); // Nov 15
+    expect(r.range.by.key[NO_KEY].calls[26]).toBe(1); // Dec 1
+    expect(r.totals.range.calls).toBe(4);
+    expect(r.range.prev).toMatchObject({ fromDay: "2026-10-06", toDay: "2026-11-04" });
     expect(r.monthDays).toBe(31);
   });
 
-  test("hourly covers the 7-day window; heat is weekday × hour in the zone", () => {
-    const r = aggregate([mk(t(12, 4, 10), { callerKeyId: "k1" }), mk(t(11, 28, 0))], { now: NOW, timeZone: TZ });
-    expect(r.hourly.hours).toBe(168);
-    expect(r.hourly.todayIndex).toBe(144);
-    expect(r.hourly.total.calls[144 + 10]).toBe(1);
-    expect(r.hourly.total.calls[0]).toBe(1);
-    expect(r.hourly.key.k1.calls[154]).toBe(1);
-    expect(r.heat.calls[5 * 24 + 10]).toBe(1); // Friday 10:00
-    expect(r.recent[0].t > r.recent[1].t).toBe(true);
+  test("today by the hour; yesterday; this month against last month", () => {
+    const d = aggregate(calls, { now: NOW, timeZone: TZ, range: { preset: "today" } });
+    expect(d.range.granularity).toBe("hour");
+    expect(d.range.buckets).toHaveLength(24);
+    expect(d.range.total.calls[10]).toBe(1);
+    expect(d.range.nowIndex).toBe(23);
+    expect(d.range.heat.calls[5 * 24 + 10]).toBe(1); // Friday 10:00
+    const y = aggregate(calls, { now: NOW, timeZone: TZ, range: { preset: "yesterday" } });
+    expect(y.range).toMatchObject({ fromDay: "2026-12-03", toDay: "2026-12-03", nowIndex: 24 });
+    const m = aggregate(calls, { now: NOW, timeZone: TZ, range: { preset: "month" } });
+    expect(m.range).toMatchObject({ fromDay: "2026-12-01", toDay: "2026-12-04", days: 4 });
+    expect(m.range.prev).toMatchObject({ fromDay: "2026-11-01" });
+    expect(m.prev.range.calls).toBe(0); // Nov 15 and 28 are past "Nov 4, 23:00"
+  });
+
+  test("90 days, and all of it by the week from the ledger's first day", () => {
+    const n = aggregate(calls, { now: NOW, timeZone: TZ, range: { preset: "90d" } });
+    expect(n.range).toMatchObject({ days: 90, granularity: "day" });
+    expect(n.totals.range.calls).toBe(5);
+    const a = aggregate(calls, { now: NOW, timeZone: TZ, range: { preset: "all" } });
+    expect(a.range.fromDay).toBe("2026-09-10");
+    expect(a.range.prev).toBeNull();
+    expect(a.range.granularity).toBe("day");
+    const old = [...calls, mk(t(1, 5))];
+    const w = aggregate(old, { now: NOW, timeZone: TZ, range: { preset: "all" } });
+    expect(w.range.granularity).toBe("week");
+    expect(w.range.buckets[0].label.startsWith("2026-01-05 – 2026-01-11")).toBe(true);
+    expect(w.totals.range.calls).toBe(6);
+    expect(w.firstDay).toBe("2026-01-05");
+  });
+
+  test("custom days, cut to today, swapped when backwards", () => {
+    const c = aggregate(calls, { now: NOW, timeZone: TZ, range: { preset: "custom", from: "2026-11-28", to: "2026-12-31" } });
+    expect(c.range).toMatchObject({ fromDay: "2026-11-28", toDay: "2026-12-04", days: 7 });
+    expect(c.totals.range.calls).toBe(3);
+    const two = aggregate(calls, { now: NOW, timeZone: TZ, range: { preset: "custom", from: "2026-12-03", to: "2026-12-04" } });
+    expect(two.range).toMatchObject({ granularity: "hour", step: 1 });
+    expect(two.range.buckets).toHaveLength(48);
+  });
+
+  test("rows carry the range and the span before it; recent calls newest first", () => {
+    const r = aggregate(calls, { now: NOW, timeZone: TZ, range: { preset: "7d" } });
+    const k1 = r.dimensions.key.find((k) => k.id === "k1")!;
+    expect(k1.windows.range.calls).toBe(1);
+    expect(k1.prev.calls).toBe(0);
+    expect(r.range.recent[0].t > r.range.recent[1].t).toBe(true);
   });
 });
 

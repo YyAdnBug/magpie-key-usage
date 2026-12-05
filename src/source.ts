@@ -204,9 +204,9 @@ export async function withMagpie<T>(options: SourceOptions, fn: (bin: string) =>
   throw last instanceof Error ? last : new Error(String(last));
 }
 
-export async function readFromCLI(days: number, options: SourceOptions = {}): Promise<{ calls: Call[]; source: SourceInfo }> {
+export async function readFromCLI(days: number | "all", options: SourceOptions = {}): Promise<{ calls: Call[]; source: SourceInfo }> {
   return withMagpie(options, async (bin) => {
-    const csv = await run(bin, ["usage", "--csv", "--days", String(days)], options.timeout);
+    const csv = await run(bin, days === "all" ? ["usage", "--csv", "all"] : ["usage", "--csv", "--days", String(days)], options.timeout);
     if (csv.trim() !== "" && !/^\uFEFF?time,/.test(csv)) throw new Error(`${bin} did not answer CSV`);
     const calls: Call[] = [];
     for (const row of parseCSVObjects(csv)) {
@@ -260,16 +260,18 @@ export async function readFromLedger(since: number, options: SourceOptions & { f
   return { calls, source: { kind: "ledger" as const, detail: file } as SourceInfo };
 }
 
-// The calls since `since`, from the CLI when it can be run, else the ledger.
-export async function loadCalls(since: number, options: SourceOptions = {}): Promise<{ calls: Call[]; source: SourceInfo }> {
+// The calls since `since` ("all": every one), from the CLI when it can be
+// run, else the ledger.
+export async function loadCalls(since: number | "all", options: SourceOptions = {}): Promise<{ calls: Call[]; source: SourceInfo }> {
   // one day more than the span: --days counts back from now, and a day of
   // the span may start before that in another time zone
-  const days = Math.max(1, Math.ceil((Date.now() - since) / 86_400_000) + 1);
+  const days = since === "all" ? ("all" as const) : Math.max(1, Math.ceil((Date.now() - since) / 86_400_000) + 1);
+  const from = since === "all" ? -Infinity : since;
   const errors: string[] = [];
   if (options.source !== "ledger") {
     try {
       const got = await readFromCLI(days, options);
-      got.calls = got.calls.filter((c) => c.t.getTime() >= since);
+      got.calls = got.calls.filter((c) => c.t.getTime() >= from);
       return got;
     } catch (e) {
       errors.push(`magpie CLI: ${(e as Error).message}`);
@@ -277,7 +279,7 @@ export async function loadCalls(since: number, options: SourceOptions = {}): Pro
     }
   }
   try {
-    const got = await readFromLedger(since, options);
+    const got = await readFromLedger(from, options);
     got.source.fallback = errors;
     return got;
   } catch (e) {

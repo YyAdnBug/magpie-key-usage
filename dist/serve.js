@@ -12,6 +12,7 @@ import { fileURLToPath } from "node:url";
 // src/shared/types.ts
 var WINDOWS = ["today", "week", "month"];
 var DIMS = ["key", "model", "upstream", "agent"];
+var RANGE_PRESETS = ["today", "yesterday", "7d", "30d", "90d", "month", "lastMonth", "all", "custom"];
 
 // src/shared/zone.ts
 var parts = /* @__PURE__ */ new Map();
@@ -87,10 +88,128 @@ function startOf(a, zone) {
   return at(a.y, a.m, a.d, zone);
 }
 
+// src/range.ts
+var HOUR = 36e5;
+var DAY_RE = /^\d{4}-\d{2}-\d{2}$/;
+function parseRange(q) {
+  const preset = RANGE_PRESETS.includes(String(q.range)) ? q.range : "30d";
+  if (preset !== "custom") return { preset };
+  const from = DAY_RE.test(String(q.from)) ? String(q.from) : "";
+  const to = DAY_RE.test(String(q.to)) ? String(q.to) : "";
+  if (!from || !to) return { preset: "30d" };
+  return from <= to ? { preset, from, to } : { preset, from: to, to: from };
+}
+var ymd = (k) => {
+  const [y, m, d] = k.split("-").map(Number);
+  return { y, m, d };
+};
+function resolveRange(spec, now, zone, first) {
+  const today = ymdOf(now, zone);
+  let a;
+  let b = today;
+  switch (spec.preset) {
+    case "today":
+      a = today;
+      break;
+    case "yesterday":
+      a = b = addDays(today, -1);
+      break;
+    case "7d":
+      a = addDays(today, -6);
+      break;
+    case "90d":
+      a = addDays(today, -89);
+      break;
+    case "month":
+      a = { y: today.y, m: today.m, d: 1 };
+      break;
+    case "lastMonth": {
+      const pm = today.m === 1 ? { y: today.y - 1, m: 12 } : { y: today.y, m: today.m - 1 };
+      a = { ...pm, d: 1 };
+      b = addDays({ y: today.y, m: today.m, d: 1 }, -1);
+      break;
+    }
+    case "all":
+      a = first && DAY_RE.test(first) && first <= keyOfYmd(today) ? ymd(first) : addDays(today, -29);
+      break;
+    case "custom":
+      a = ymd(spec.from);
+      b = ymd(spec.to);
+      if (keyOfYmd(b) > keyOfYmd(today)) b = today;
+      if (keyOfYmd(a) > keyOfYmd(b)) a = b;
+      break;
+    default:
+      a = addDays(today, -29);
+  }
+  const from = startOf(a, zone);
+  const end = startOf(addDays(b, 1), zone);
+  const until = Math.min(end, now + 1);
+  const days = Math.round((end - from) / 864e5);
+  let prev = null;
+  if (spec.preset !== "all") {
+    if (spec.preset === "month" || spec.preset === "lastMonth") {
+      const pm = a.m === 1 ? { y: a.y - 1, m: 12 } : { y: a.y, m: a.m - 1 };
+      const pa = { ...pm, d: 1 };
+      const pFrom = startOf(pa, zone);
+      const pEndAll = from;
+      const pUntil = Math.min(pEndAll, pFrom + (until - from));
+      prev = { fromYmd: pa, toYmd: ymdOf(pUntil - 1, zone), from: pFrom, until: pUntil };
+    } else {
+      const pa = addDays(a, -days);
+      const pFrom = startOf(pa, zone);
+      const pUntil = Math.min(from, pFrom + (until - from));
+      prev = { fromYmd: pa, toYmd: addDays(a, -1), from: pFrom, until: pUntil };
+    }
+  }
+  return { preset: spec.preset, fromYmd: a, toYmd: b, from, end, until, days, prev };
+}
+var p2 = (n) => String(n).padStart(2, "0");
+function cutRange(r, zone) {
+  if (r.days <= 3) {
+    const step = r.days === 1 ? 1 : r.days === 2 ? 1 : 2;
+    const starts2 = [];
+    for (let t = r.from; t < r.end; t += step * HOUR) starts2.push(t);
+    const buckets2 = starts2.map((t) => {
+      const w = wall(t, zone);
+      const z = wall(t + step * HOUR - 1, zone);
+      const hh = `${p2(w.h)}:00`;
+      const label = `${r.days > 1 ? `${w.m}/${w.d} ` : ""}${hh}\u2013${p2(z.h)}:59`;
+      const tick = r.days === 1 ? w.h % 3 === 0 ? hh : "" : w.h === 0 ? `${w.m}/${w.d}` : w.h % 6 === 0 ? hh : "";
+      return { start: new Date(t).toISOString(), label, tick };
+    });
+    return { granularity: "hour", step, buckets: buckets2, starts: starts2, index: (t) => t >= r.from && t < r.end ? Math.floor((t - r.from) / (step * HOUR)) : -1 };
+  }
+  const daysList = [];
+  for (let i = 0; i < r.days; i += 1) daysList.push(addDays(r.fromYmd, i));
+  if (r.days <= 120) {
+    const idx2 = new Map(daysList.map((d, i) => [keyOfYmd(d), i]));
+    const starts2 = daysList.map((d) => startOf(d, zone));
+    const every = r.days <= 16 ? 1 : r.days <= 45 ? 5 : 10;
+    const buckets2 = daysList.map((d, i) => ({
+      start: new Date(starts2[i]).toISOString(),
+      label: keyOfYmd(d),
+      tick: i === 0 || d.d === 1 || (every > 1 ? d.d % every === 0 && d.d < 30 : true) ? `${d.m}/${d.d}` : ""
+    }));
+    return { granularity: "day", step: 1, buckets: buckets2, starts: starts2, index: (t) => t >= r.from && t < r.end ? idx2.get(dayKey(t, zone)) ?? -1 : -1 };
+  }
+  const weeks = Math.ceil(r.days / 7);
+  const idx = new Map(daysList.map((d, i) => [keyOfYmd(d), Math.floor(i / 7)]));
+  const starts = [];
+  const buckets = [];
+  for (let k = 0; k < weeks; k += 1) {
+    const a = daysList[k * 7];
+    const b = daysList[Math.min(daysList.length - 1, k * 7 + 6)];
+    starts.push(startOf(a, zone));
+    buckets.push({ start: new Date(starts[k]).toISOString(), label: `${keyOfYmd(a)} \u2013 ${keyOfYmd(b)}`, tick: k % 4 === 0 ? `${a.m}/${a.d}` : "" });
+  }
+  return { granularity: "week", step: 7, buckets, starts, index: (t) => t >= r.from && t < r.end ? idx.get(dayKey(t, zone)) ?? -1 : -1 };
+}
+
 // src/aggregate.ts
 var NO_KEY = "none";
-var HOUR = 36e5;
-var RECENT = 80;
+var HOUR2 = 36e5;
+var RECENT = 120;
+var KEYS = [...WINDOWS, "range"];
 var CHILD = { key: "model", model: "key", upstream: "model", agent: "model" };
 function periods(now, zone) {
   const t = ymdOf(now, zone);
@@ -99,7 +218,6 @@ function periods(now, zone) {
   const week = startOf(addDays(t, -6), zone);
   const yesterday = startOf(addDays(t, -1), zone);
   const prevWeek = startOf(addDays(t, -13), zone);
-  const days30 = startOf(addDays(t, -29), zone);
   const month = startOf({ y: t.y, m: t.m, d: 1 }, zone);
   const nm = t.m === 12 ? { y: t.y + 1, m: 1 } : { y: t.y, m: t.m + 1 };
   const pm = t.m === 1 ? { y: t.y - 1, m: 12 } : { y: t.y, m: t.m - 1 };
@@ -110,11 +228,13 @@ function periods(now, zone) {
     week: [prevWeek, Math.min(week, prevWeek + (now - week))],
     month: [prevMonth, Math.min(month, prevMonth + (now - month))]
   };
-  const earliest = Math.min(prevMonth, prevWeek, days30);
-  return { today, week, month, nextMonth, prevMonth, days30, tomorrow, prev, earliest, todayYmd: t };
+  return { today, week, month, nextMonth, prevMonth, tomorrow, prev, earliest: Math.min(prevMonth, prevWeek), todayYmd: t };
 }
-function earliestStart(now, zone) {
-  return periods(now, zone).earliest;
+function earliestStart(now, zone, spec, first) {
+  const p = periods(now, zone);
+  if (!spec) return p.earliest;
+  const r = resolveRange(spec, now, zone, first);
+  return Math.min(p.earliest, r.prev ? r.prev.from : r.from);
 }
 function blank() {
   return { calls: 0, errors: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0, cost: 0, unpriced: 0 };
@@ -135,9 +255,7 @@ function add(t, c) {
     t.cost += c.cost;
   }
 }
-function blankWindows() {
-  return { today: blank(), week: blank(), month: blank() };
-}
+var blankWindows = () => ({ today: blank(), week: blank(), month: blank(), range: blank() });
 function blankSeries(n) {
   const z = () => new Array(n).fill(0);
   return { calls: z(), errors: z(), input: z(), output: z(), cacheRead: z(), cacheWrite: z(), cost: z() };
@@ -190,7 +308,7 @@ function keyOf(c, dim) {
 function group(map, part, at2) {
   let g = map.get(part.id);
   if (!g) {
-    g = { ...part, last: at2, windows: blankWindows(), children: /* @__PURE__ */ new Map() };
+    g = { ...part, last: at2, windows: blankWindows(), prev: blank(), children: /* @__PURE__ */ new Map() };
     map.set(part.id, g);
   } else if (at2 > g.last) {
     g.last = at2;
@@ -207,10 +325,11 @@ function finish(map, withChildren) {
     kind: g.kind,
     last: new Date(g.last).toISOString(),
     windows: g.windows,
+    prev: g.prev,
     ...withChildren ? { children: finish(g.children, false) } : {}
   }));
   rows.sort(
-    (a, b) => tot(b.windows.month) - tot(a.windows.month) || tot(b.windows.week) - tot(a.windows.week) || tot(b.windows.today) - tot(a.windows.today) || a.label.localeCompare(b.label)
+    (a, b) => tot(b.windows.range) - tot(a.windows.range) || tot(b.windows.month) - tot(a.windows.month) || tot(b.windows.week) - tot(a.windows.week) || a.label.localeCompare(b.label)
   );
   return rows;
 }
@@ -218,62 +337,76 @@ function aggregate(calls, options) {
   const zone = options.timeZone;
   const now = options.now ?? Date.now();
   const p = periods(now, zone);
+  const firstDay = options.firstDay ?? (calls.length ? dayKey(Math.min(...calls.map((c) => c.t.getTime())), zone) : void 0);
+  const r = resolveRange(options.range ?? { preset: "30d" }, now, zone, firstDay);
+  const cut = cutRange(r, zone);
+  const nb = cut.buckets.length;
   const totals = blankWindows();
   const prev = blankWindows();
   const maps = Object.fromEntries(DIMS.map((d) => [d, /* @__PURE__ */ new Map()]));
-  const days = [];
-  const startYmd = ymdOf(p.earliest, zone);
-  for (let i = 0; ; i += 1) {
-    const k = keyOfYmd(addDays(startYmd, i));
-    days.push(k);
-    if (k === keyOfYmd(p.todayYmd) || i > 400) break;
-  }
-  const dayIndex = new Map(days.map((k, i) => [k, i]));
-  const nd = days.length;
-  const daily = blankSeries(nd);
-  const dailyBy = Object.fromEntries(DIMS.map((d) => [d, /* @__PURE__ */ new Map()]));
-  const nh = Math.round((p.tomorrow - p.week) / HOUR);
+  const nh = Math.round((p.tomorrow - p.week) / HOUR2);
   const hourly = blankSeries(nh);
-  const hourlyBy = Object.fromEntries(DIMS.map((d) => [d, /* @__PURE__ */ new Map()]));
+  const cardDays = [];
+  const monthYmd = ymdOf(p.month, zone);
+  for (let i = 0; i < 31; i += 1) {
+    const k = keyOfYmd(addDays(monthYmd, i));
+    if (k > keyOfYmd(p.todayYmd)) break;
+    cardDays.push(k);
+  }
+  const cardDayIdx = new Map(cardDays.map((k, i) => [k, i]));
+  const daily = blankSeries(cardDays.length);
+  const total = blankSeries(nb);
+  const prevTotal = r.prev ? blankSeries(nb) : null;
+  const by = Object.fromEntries(DIMS.map((d) => [d, /* @__PURE__ */ new Map()]));
   const heat = blankSeries(7 * 24);
   const recent = [];
   let counted = 0;
+  const prevIndex = (t) => r.prev ? cut.index(t - r.prev.from + r.from) : -1;
   for (const c of calls) {
     const t = c.t.getTime();
-    if (!(t >= p.earliest) || t > now) continue;
-    const inWin = { today: t >= p.today, week: t >= p.week, month: t >= p.month };
+    if (t > now) continue;
+    const inWin = { today: t >= p.today, week: t >= p.week, month: t >= p.month, range: t >= r.from && t < r.until };
+    const inPrev = r.prev != null && t >= r.prev.from && t < r.prev.until;
+    if (!inWin.week && !inWin.month && !inWin.range && !inPrev && t < p.earliest) continue;
     for (const w of WINDOWS) {
-      if (inWin[w]) add(totals[w], c);
       const [a, b] = p.prev[w];
       if (t >= a && t < b) add(prev[w], c);
     }
+    if (inPrev) add(prev.range, c);
+    for (const w of KEYS) if (inWin[w]) add(totals[w], c);
     const parts2 = Object.fromEntries(DIMS.map((d) => [d, keyOf(c, d)]));
-    if (inWin.week || inWin.month) {
-      counted += 1;
-      recent.push(c);
+    if (inWin.week || inWin.month || inWin.range || inPrev) {
       for (const dim of DIMS) {
         const g = group(maps[dim], parts2[dim], t);
         const child = group(g.children, parts2[CHILD[dim]], t);
-        for (const w of WINDOWS) {
+        for (const w of KEYS) {
           if (!inWin[w]) continue;
           add(g.windows[w], c);
           add(child.windows[w], c);
         }
+        if (inPrev) {
+          add(g.prev, c);
+          add(child.prev, c);
+        }
       }
     }
-    const di = dayIndex.get(dayKey(t, zone));
-    if (di != null) {
-      addAt(daily, di, c);
-      for (const dim of DIMS) addAt(seriesIn(dailyBy[dim], parts2[dim].id, nd), di, c);
-    }
-    const hi = Math.floor((t - p.week) / HOUR);
-    if (hi >= 0 && hi < nh) {
-      addAt(hourly, hi, c);
-      for (const dim of DIMS) addAt(seriesIn(hourlyBy[dim], parts2[dim].id, nh), hi, c);
-    }
-    if (t >= p.days30) {
+    const hi = Math.floor((t - p.week) / HOUR2);
+    if (hi >= 0 && hi < nh) addAt(hourly, hi, c);
+    const di = cardDayIdx.get(dayKey(t, zone));
+    if (di != null && t >= p.month) addAt(daily, di, c);
+    if (inWin.range) {
+      counted += 1;
+      const i = cut.index(t);
+      if (i >= 0) {
+        addAt(total, i, c);
+        for (const dim of DIMS) addAt(seriesIn(by[dim], parts2[dim].id, nb), i, c);
+      }
       const w = wall(t, zone);
       addAt(heat, w.wd * 24 + w.h, c);
+      recent.push(c);
+    } else if (inPrev && prevTotal) {
+      const i = prevIndex(t);
+      if (i >= 0) addAt(prevTotal, i, c);
     }
   }
   recent.sort((a, b) => b.t.getTime() - a.t.getTime());
@@ -281,56 +414,63 @@ function aggregate(calls, options) {
   const iso = (t) => new Date(t).toISOString();
   const tidyMap = (m) => Object.fromEntries([...m].map(([k, s]) => [k, tidy(s)]));
   const dimensions = Object.fromEntries(DIMS.map((d) => [d, finish(maps[d], true)]));
-  const monthDays = Math.round((p.nextMonth - p.month) / 864e5);
+  let nowIndex = nb;
+  if (now < r.end) {
+    const i = cut.index(now);
+    nowIndex = i >= 0 ? i : nb;
+  }
   return {
     generatedAt: (/* @__PURE__ */ new Date()).toISOString(),
     now: iso(now),
     timeZone: zone,
     starts: { today: iso(p.today), week: iso(p.week), month: iso(p.month) },
-    startDays: {
-      today: dayKey(p.today, zone),
-      week: dayKey(p.week, zone),
-      month: dayKey(p.month, zone),
-      prevMonth: dayKey(p.prevMonth, zone),
-      days30: dayKey(p.days30, zone)
-    },
+    startDays: { today: dayKey(p.today, zone), week: dayKey(p.week, zone), month: dayKey(p.month, zone) },
     monthEnd: iso(p.nextMonth),
-    monthDays,
-    prevRanges: {
-      today: [iso(p.prev.today[0]), iso(p.prev.today[1])],
-      week: [iso(p.prev.week[0]), iso(p.prev.week[1])],
-      month: [iso(p.prev.month[0]), iso(p.prev.month[1])]
-    },
+    monthDays: Math.round((p.nextMonth - p.month) / 864e5),
     calls: counted,
     totals,
     prev,
     dimensions,
-    daily: { days, total: tidy(daily), ...Object.fromEntries(DIMS.map((d) => [d, tidyMap(dailyBy[d])])) },
-    hourly: {
-      start: iso(p.week),
-      hours: nh,
-      todayIndex: Math.round((p.today - p.week) / HOUR),
-      total: tidy(hourly),
-      ...Object.fromEntries(DIMS.map((d) => [d, tidyMap(hourlyBy[d])]))
+    cards: {
+      hourly: { start: iso(p.week), hours: nh, todayIndex: Math.round((p.today - p.week) / HOUR2), total: tidy(hourly) },
+      daily: { days: cardDays, total: tidy(daily) }
     },
-    heat: { from: iso(p.days30), ...tidy(heat) },
-    recent: recent.map(
-      (c) => ({
-        t: c.t.toISOString(),
-        key: keyOf(c, "key").id,
-        keyName: keyOf(c, "key").label,
-        model: keyOf(c, "model").id,
-        upstreamName: keyOf(c, "upstream").label,
-        agent: c.agent,
-        input: c.input,
-        output: c.output,
-        cacheRead: c.cacheRead,
-        cacheWrite: c.cacheWrite,
-        cost: c.cost,
-        failed: c.failed,
-        handedOn: c.handedOn
-      })
-    )
+    range: {
+      preset: r.preset,
+      fromDay: keyOfYmd(r.fromYmd),
+      toDay: keyOfYmd(r.toYmd),
+      days: r.days,
+      from: iso(r.from),
+      end: iso(r.end),
+      until: iso(r.until),
+      prev: r.prev ? { fromDay: keyOfYmd(r.prev.fromYmd), toDay: keyOfYmd(r.prev.toYmd), from: iso(r.prev.from), until: iso(r.prev.until) } : null,
+      granularity: cut.granularity,
+      step: cut.step,
+      buckets: cut.buckets,
+      nowIndex,
+      total: tidy(total),
+      prevTotal: prevTotal ? tidy(prevTotal) : null,
+      by: Object.fromEntries(DIMS.map((d) => [d, tidyMap(by[d])])),
+      heat: tidy(heat),
+      recent: recent.map(
+        (c) => ({
+          t: c.t.toISOString(),
+          key: keyOf(c, "key").id,
+          keyName: keyOf(c, "key").label,
+          model: keyOf(c, "model").id,
+          upstreamName: keyOf(c, "upstream").label,
+          agent: c.agent,
+          input: c.input,
+          output: c.output,
+          cacheRead: c.cacheRead,
+          cacheWrite: c.cacheWrite,
+          cost: c.cost,
+          failed: c.failed,
+          handedOn: c.handedOn
+        })
+      )
+    },
+    firstDay
   };
 }
 
@@ -558,7 +698,7 @@ async function withMagpie(options, fn) {
 }
 async function readFromCLI(days, options = {}) {
   return withMagpie(options, async (bin) => {
-    const csv = await run(bin, ["usage", "--csv", "--days", String(days)], options.timeout);
+    const csv = await run(bin, days === "all" ? ["usage", "--csv", "all"] : ["usage", "--csv", "--days", String(days)], options.timeout);
     if (csv.trim() !== "" && !/^\uFEFF?time,/.test(csv)) throw new Error(`${bin} did not answer CSV`);
     const calls = [];
     for (const row of parseCSVObjects(csv)) {
@@ -607,12 +747,13 @@ async function readFromLedger(since, options = {}) {
   return { calls, source: { kind: "ledger", detail: file } };
 }
 async function loadCalls(since, options = {}) {
-  const days = Math.max(1, Math.ceil((Date.now() - since) / 864e5) + 1);
+  const days = since === "all" ? "all" : Math.max(1, Math.ceil((Date.now() - since) / 864e5) + 1);
+  const from = since === "all" ? -Infinity : since;
   const errors = [];
   if (options.source !== "ledger") {
     try {
       const got = await readFromCLI(days, options);
-      got.calls = got.calls.filter((c) => c.t.getTime() >= since);
+      got.calls = got.calls.filter((c) => c.t.getTime() >= from);
       return got;
     } catch (e) {
       errors.push(`magpie CLI: ${e.message}`);
@@ -620,7 +761,7 @@ async function loadCalls(since, options = {}) {
     }
   }
   try {
-    const got = await readFromLedger(since, options);
+    const got = await readFromLedger(from, options);
     got.source.fallback = errors;
     return got;
   } catch (e) {
@@ -713,7 +854,7 @@ function totalTokens(t) {
 }
 
 // src/version.ts
-var VERSION = "0.3.0";
+var VERSION = "0.4.0";
 
 // src/server.ts
 var PLUGIN_NAME = "magpie-key-usage";
@@ -729,9 +870,12 @@ function prefsFile(options = {}) {
 var ok = {
   dim: (v) => DIMS.includes(v),
   metric: (v) => ["total", "io", "calls", "cost"].includes(v),
-  sortWin: (v) => WINDOWS.includes(v),
-  trendRange: (v) => ["24h", "7d", "30d", "month"].includes(v),
+  sortWin: (v) => [...WINDOWS, "range"].includes(v),
+  range: (v) => RANGE_PRESETS.includes(v),
+  rangeFrom: (v) => typeof v === "string" && /^\d{4}-\d{2}-\d{2}$/.test(v),
+  rangeTo: (v) => typeof v === "string" && /^\d{4}-\d{2}-\d{2}$/.test(v),
   trendBy: (v) => ["total", "parts", ...DIMS].includes(v),
+  trendCum: (v) => typeof v === "boolean",
   units: (v) => ["auto", "zh", "en"].includes(v)
 };
 function cleanPrefs(raw) {
@@ -753,12 +897,13 @@ function tableCSV(data, dim) {
   const rows = data.dimensions[dim] || [];
   const head = ["window", "level", "id", "name", "parent", "calls", "errors", "total_tokens", "input", "output", "cache_read", "cache_write", "cost_usd", "unpriced"];
   const out = [head.join(",")];
-  for (const w of WINDOWS) {
+  const label = (w) => w === "range" ? `${data.range.fromDay}..${data.range.toDay}` : w;
+  for (const w of [...WINDOWS, "range"]) {
     for (const r of rows) {
       const line = (level, x, parent) => {
         const t = x.windows[w];
         if (!t.calls && !totalTokens(t)) return;
-        out.push([w, level, x.id, x.label, parent, t.calls, t.errors, totalTokens(t), t.input, t.output, t.cacheRead, t.cacheWrite, t.cost.toFixed(6), t.unpriced].map(csvCell).join(","));
+        out.push([label(w), level, x.id, x.label, parent, t.calls, t.errors, totalTokens(t), t.input, t.output, t.cacheRead, t.cacheWrite, t.cost.toFixed(6), t.unpriced].map(csvCell).join(","));
       };
       line(dim, r, "");
       for (const c of r.children || []) line("child", c, r.id);
@@ -851,13 +996,42 @@ var TYPES = {
 };
 var BRIDGE = `(() => {
   const themed = [];
+  const waiting = new Map();
+  let next = 1;
+  const inFrame = parent !== window;
+  function call(method, params) {
+    if (!inFrame) return Promise.reject(new Error("not in Magpie"));
+    const id = ++next;
+    return new Promise((resolve, reject) => {
+      waiting.set(id, { resolve, reject });
+      parent.postMessage({ magpie: 1, id, method, params }, "*");
+      setTimeout(() => {
+        if (waiting.delete(id)) reject(new Error("Magpie did not answer"));
+      }, 8000);
+    });
+  }
   addEventListener("message", (e) => {
     const m = e.data;
-    if (!m || m.magpie !== 1 || e.source !== parent || m.event !== "theme") return;
-    for (const fn of themed) { try { fn(m.data); } catch {} }
+    if (!m || m.magpie !== 1 || e.source !== parent) return;
+    if (m.event === "theme") {
+      for (const fn of themed) { try { fn(m.data); } catch {} }
+      return;
+    }
+    const w = waiting.get(m.id);
+    if (!w) return;
+    waiting.delete(m.id);
+    if (m.error) w.reject(new Error(m.error));
+    else w.resolve(m.result);
   });
-  window.magpie = { onTheme(fn) { themed.push(fn); } };
-  if (parent !== window) parent.postMessage({ magpie: 1, id: 1, method: "hello" }, "*");
+  window.magpie = {
+    inFrame,
+    onTheme(fn) { themed.push(fn); },
+    image: {
+      copy: (png) => call("image.copy", { png }),
+      save: (png, name) => call("image.save", { png, name }),
+    },
+  };
+  if (inFrame) parent.postMessage({ magpie: 1, id: 1, method: "hello" }, "*");
 })();`;
 var cachedBuild = "";
 function buildId(dir = uiDir()) {
@@ -895,36 +1069,45 @@ async function startServer(options = {}) {
   const clock = options.now || (() => Date.now());
   const prefsPath = prefsFile(options);
   let boundPort = requestedPort;
-  let cache = { at: 0, data: null, pending: null, error: "" };
-  async function refresh() {
-    if (cache.pending) return cache.pending;
+  let firstDay;
+  const cache = /* @__PURE__ */ new Map();
+  const keyOf2 = (spec) => spec.preset === "custom" ? `custom:${spec.from}:${spec.to}` : spec.preset;
+  async function refresh(spec) {
+    const k = keyOf2(spec);
+    const hit = cache.get(k) ?? { at: 0, data: null, pending: null, error: "" };
+    if (hit.pending) return hit.pending;
     const pending = (async () => {
-      const s2 = await settings();
-      const display = resolveDisplay(s2.raw, options, s2.from);
+      const st = await settings();
+      const display = resolveDisplay(st.raw, options, st.from);
       const now = clock();
-      const got = await load(earliestStart(now, display.timeZone));
-      const data2 = aggregate(got.calls, { now, timeZone: display.timeZone });
+      const since = spec.preset === "all" ? "all" : earliestStart(now, display.timeZone, spec, firstDay);
+      const got = await load(since);
+      const data2 = aggregate(got.calls, { now, timeZone: display.timeZone, range: spec, firstDay: spec.preset === "all" ? void 0 : firstDay });
+      if (spec.preset === "all" && data2.firstDay) firstDay = data2.firstDay;
       return { ...data2, source: got.source, display, version: VERSION };
     })().then((data2) => {
-      cache = { at: Date.now(), data: data2, pending: null, error: "" };
+      cache.set(k, { at: Date.now(), data: data2, pending: null, error: "" });
       return data2;
     }).catch((e) => {
-      cache = { ...cache, pending: null, error: e?.message || String(e) };
-      if (cache.data) return cache.data;
+      const cur = cache.get(k) ?? hit;
+      cache.set(k, { ...cur, pending: null, error: e?.message || String(e) });
+      if (cur.data) return cur.data;
       throw e;
     });
-    cache.pending = pending;
+    cache.set(k, { ...hit, pending });
+    if (cache.size > 12) cache.delete(cache.keys().next().value);
     return pending;
   }
-  async function data(fresh) {
-    if (!fresh && cache.data) {
-      const stale = Date.now() - cache.at >= CACHE_MS;
-      if (stale) void refresh().catch(() => {
+  async function data(spec, fresh) {
+    const hit = cache.get(keyOf2(spec));
+    if (!fresh && hit?.data) {
+      const stale = Date.now() - hit.at >= CACHE_MS;
+      if (stale) void refresh(spec).catch(() => {
       });
-      return { ...cache.data, stale, refreshError: cache.error };
+      return { ...hit.data, stale, refreshError: hit.error };
     }
-    const d = await refresh();
-    return { ...d, stale: false, refreshError: cache.error };
+    const d = await refresh(spec);
+    return { ...d, stale: false, refreshError: cache.get(keyOf2(spec))?.error || "" };
   }
   async function readPrefs() {
     try {
@@ -989,7 +1172,8 @@ async function startServer(options = {}) {
         if (!originOK(req, boundPort)) return json(res, 403, { error: "invalid origin" });
         const given = req.headers["x-key-usage-token"] || url.searchParams.get("token");
         if (given !== token) return json(res, 401, { error: "missing or invalid token" });
-        if (url.pathname === "/api/usage") return json(res, 200, await data(url.searchParams.get("fresh") === "1"));
+        const spec = parseRange({ range: url.searchParams.get("range"), from: url.searchParams.get("from"), to: url.searchParams.get("to") });
+        if (url.pathname === "/api/usage") return json(res, 200, await data(spec, url.searchParams.get("fresh") === "1"));
         if (url.pathname === "/api/prefs") {
           if (req.method === "PUT") {
             let body2;
@@ -1005,7 +1189,7 @@ async function startServer(options = {}) {
         if (url.pathname === "/api/export.csv") {
           const q = url.searchParams.get("dim");
           const dim = DIMS.includes(q) ? q : "key";
-          const body2 = tableCSV(await data(false), dim);
+          const body2 = tableCSV(await data(spec, false), dim);
           res.writeHead(200, {
             "Content-Type": "text/csv; charset=utf-8",
             "Content-Disposition": `attachment; filename="magpie-key-usage-${dim}-${(/* @__PURE__ */ new Date()).toISOString().slice(0, 10)}.csv"`,
@@ -1079,7 +1263,7 @@ async function startServer(options = {}) {
   if (!server) throw new Error(`port ${requestedPort} is in use by something else; set this plugin's "port" option`);
   const addr = server.address();
   boundPort = typeof addr === "object" && addr ? addr.port : requestedPort;
-  if (!options.load) void refresh().catch(() => {
+  if (!options.load) void refresh({ preset: "30d" }).catch(() => {
   });
   const s = server;
   return { port: boundPort, token, close: () => stop(s) };

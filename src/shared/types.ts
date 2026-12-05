@@ -1,8 +1,11 @@
 // What the plugin's service answers at /api/usage, shared by the host part
 // (src/) and the page (web/).
 
+// The three fixed windows the cards and the table always show.
 export const WINDOWS = ["today", "week", "month"] as const;
 export type Win = (typeof WINDOWS)[number];
+// ...and the range the reader picked, which every other panel follows.
+export type WinKey = Win | "range";
 
 export const DIMS = ["key", "model", "upstream", "agent"] as const;
 export type Dim = (typeof DIMS)[number];
@@ -20,6 +23,15 @@ export type Metric = (typeof METRICS)[number];
 export const PARTS = ["input", "output", "cacheRead", "cacheWrite"] as const;
 export type Part = (typeof PARTS)[number];
 
+// The ranges the reader can pick; "custom" takes two calendar days.
+export const RANGE_PRESETS = ["today", "yesterday", "7d", "30d", "90d", "month", "lastMonth", "all", "custom"] as const;
+export type RangePreset = (typeof RANGE_PRESETS)[number];
+export interface RangeSpec {
+  preset: RangePreset;
+  from?: string; // YYYY-MM-DD, custom only
+  to?: string;
+}
+
 export interface Totals {
   calls: number;
   errors: number;
@@ -32,7 +44,7 @@ export interface Totals {
   unpriced: number;
 }
 
-export type Windows = Record<Win, Totals>;
+export type Windows = Record<WinKey, Totals>;
 
 export interface Row {
   id: string;
@@ -41,10 +53,11 @@ export interface Row {
   kind: "key" | "none" | "model" | "account" | "api-key" | "provider" | "agent";
   last: string;
   windows: Windows;
+  prev: Totals; // the span before the picked range
   children?: Row[];
 }
 
-// One array per series value, a point each.
+// One array per value, a point each.
 export interface Series {
   calls: number[];
   errors: number[];
@@ -81,24 +94,52 @@ export interface Display {
   from: { units: string; currency: string; timeZone: string }; // where each came from
 }
 
+export interface Bucket {
+  start: string; // ISO instant
+  label: string; // the tooltip's heading
+  tick: string; // the axis label, "" for none
+}
+
+// The picked range: its days, the span before it, and its series.
+export interface RangeInfo {
+  preset: RangePreset;
+  fromDay: string;
+  toDay: string;
+  days: number; // calendar days in it
+  from: string; // ISO: its first midnight
+  end: string; // ISO: the midnight after its last day
+  until: string; // ISO: where its calls stop (end, or now)
+  prev: { fromDay: string; toDay: string; from: string; until: string } | null;
+  granularity: "hour" | "day" | "week";
+  step: number; // hours a point is (granularity hour), else 1
+  buckets: Bucket[];
+  nowIndex: number; // the point now falls in; buckets.length when it is past
+  total: Series;
+  prevTotal: Series | null; // the span before, point for point
+  by: Record<Dim, Record<string, Series>>;
+  heat: Series; // weekday (0 = Sunday) × hour
+  recent: RecentCall[];
+}
+
 export interface Usage {
   generatedAt: string;
   now: string;
   timeZone: string;
-  // the start of each window, and the span before each it is compared with
   starts: Record<Win, string>;
-  startDays: Record<Win | "prevMonth" | "days30", string>;
+  startDays: Record<Win, string>;
   monthEnd: string;
   monthDays: number;
-  prevRanges: Record<Win, [string, string]>;
   calls: number;
   totals: Windows;
-  prev: Windows;
+  prev: Windows; // each window against the same span before it
   dimensions: Record<Dim, Row[]>;
-  daily: { days: string[]; total: Series } & Record<Dim, Record<string, Series>>;
-  hourly: { start: string; hours: number; todayIndex: number; total: Series } & Record<Dim, Record<string, Series>>;
-  heat: Series & { from: string };
-  recent: RecentCall[];
+  // for the cards' sparklines
+  cards: {
+    hourly: { start: string; hours: number; todayIndex: number; total: Series };
+    daily: { days: string[]; total: Series };
+  };
+  range: RangeInfo;
+  firstDay?: string; // the ledger's first day, once known
   source: { kind: "cli" | "ledger"; detail: string; fallback?: string[] };
   display: Display;
   version: string;
@@ -109,9 +150,12 @@ export interface Usage {
 export interface Prefs {
   dim?: Dim;
   metric?: Metric;
-  sortWin?: Win;
-  trendRange?: "24h" | "7d" | "30d" | "month";
-  trendBy?: "total" | Dim | "parts";
+  sortWin?: WinKey;
+  range?: RangePreset;
+  rangeFrom?: string;
+  rangeTo?: string;
+  trendBy?: "total" | "parts" | Dim;
+  trendCum?: boolean;
   budget?: { tokens?: number; cost?: number };
   units?: "auto" | "zh" | "en";
 }

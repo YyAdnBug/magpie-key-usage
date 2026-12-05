@@ -1,6 +1,6 @@
 {
   "name": "magpie-key-usage",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "A Magpie page: token usage by gateway key, down to each key's models, with today, the last 7 days and this month side by side.",
   "type": "module",
   "license": "MIT",
@@ -42,7 +42,7 @@
     "cost"
   ],
   "magpie": {
-    "name": "Key 用量 / Key usage",
+    "name": "magpie-key-usage",
     "summary": {
       "en": "Token usage by gateway key, down to each key's models, with today, the last 7 days and this month side by side; also by model, upstream account and agent, with trend charts, token mix, share, heatmap and a monthly budget.",
       "zh": "按网关 Key 统计 Token 用量，可展开到每个 Key 用的模型；今天、近 7 天、本月并排对比，也可按模型、上游账号和 Agent 查看，附趋势图、Token 构成、占比、时段热力图和月度预算。"
@@ -82,10 +82,12 @@
     "@vitejs/plugin-react": "5.2.0",
     "class-variance-authority": "0.7.1",
     "clsx": "2.1.1",
+    "date-fns": "4.4.0",
     "esbuild": "0.28.2",
     "lucide-react": "1.87.0",
     "radix-ui": "1.8.1",
     "react": "19.3.1",
+    "react-day-picker": "10.0.2",
     "react-dom": "19.3.1",
     "tailwind-merge": "3.7.3",
     "tailwindcss": "4.3.5",

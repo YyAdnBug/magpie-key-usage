@@ -34,21 +34,22 @@ function WinCard({ win }: { win: Win }) {
   const hit = cacheHitRate(t);
 
   // today by the hour, the 7 days by 4 hours, the month by the day
-  const nowIdx = Math.floor((Date.parse(u.now) - Date.parse(u.hourly.start)) / 3_600_000);
-  const hourly = seriesOf(u.hourly.total, metric);
+  const H = u.cards.hourly;
+  const nowIdx = Math.floor((Date.parse(u.now) - Date.parse(H.start)) / 3_600_000);
+  const hourly = seriesOf(H.total, metric);
   let spark: number[];
-  if (win === "today") spark = hourly.slice(u.hourly.todayIndex, nowIdx + 1);
+  if (win === "today") spark = hourly.slice(H.todayIndex, nowIdx + 1);
   else if (win === "week") {
     const h = hourly.slice(0, nowIdx + 1);
     spark = Array.from({ length: Math.ceil(h.length / 4) }, (_, i) => h.slice(i * 4, i * 4 + 4).reduce((a, b) => a + b, 0));
-  } else spark = seriesOf(u.daily.total, metric).slice(u.daily.days.indexOf(u.startDays.month));
+  } else spark = seriesOf(u.cards.daily.total, metric);
 
   const fc = win === "month" ? monthForecast(u, metric) : null;
   const budget = metric === "total" ? prefs.budget?.tokens : metric === "cost" ? prefs.budget?.cost : 0;
 
   return (
     <Card className="gap-0 py-0">
-      <CardContent className="flex flex-col gap-1 p-4">
+      <CardContent className="flex flex-col gap-0.5 px-3.5 py-3">
         <div className="flex items-center justify-between text-xs text-muted-foreground">
           <span className="font-medium text-foreground/80">{w[win]}</span>
           <span className="tabular-nums">{span}</span>
@@ -56,7 +57,7 @@ function WinCard({ win }: { win: Win }) {
         <div className="flex items-baseline gap-2">
           <Tooltip>
             <TooltipTrigger asChild>
-              <span className="text-[28px] leading-9 font-semibold tracking-tight tabular-nums">
+              <span className="text-2xl leading-8 font-semibold tracking-tight tabular-nums">
                 {F(metricOf(t, metric))}
                 {metric === "cost" && t.unpriced ? "*" : ""}
               </span>
@@ -75,12 +76,12 @@ function WinCard({ win }: { win: Win }) {
             </Badge>
           )}
         </div>
-        <div className="text-xs text-muted-foreground">
+        <div className="text-[11px] text-muted-foreground">
           {vs} {F(metricOf(prev, metric))}
         </div>
 
         {/* what the total is made of */}
-        <div className="mt-2">
+        <div className="mt-1.5">
           <PartsBar
             parts={[
               { id: "cacheRead", name: w.cacheRead, value: t.cacheRead, color: PART_COLORS.cacheRead },
@@ -89,9 +90,9 @@ function WinCard({ win }: { win: Win }) {
               { id: "cacheWrite", name: w.cacheWrite, value: t.cacheWrite, color: PART_COLORS.cacheWrite },
             ]}
             format={(v) => compact(v, f)}
-            height={8}
+            height={6}
           />
-          <div className="mt-1.5 grid grid-cols-2 gap-x-3 gap-y-0.5 text-xs">
+          <div className="mt-1 grid grid-cols-2 gap-x-3 text-[11px]">
             <Part color={PART_COLORS.input} name={w.input} value={compact(t.input, f)} />
             <Part color={PART_COLORS.output} name={w.output} value={compact(t.output, f)} />
             <Part color={PART_COLORS.cacheRead} name={w.cacheRead} value={compact(t.cacheRead, f)} />
@@ -99,19 +100,19 @@ function WinCard({ win }: { win: Win }) {
           </div>
         </div>
 
-        <div className="mt-1 text-xs text-muted-foreground">
+        <div className="mt-1 text-[11px] text-muted-foreground">
           {w.calls(t.calls)} · {money(t.cost, f)}
           {hit != null && ` · ${w.cacheHit} ${pct(hit, 0)}`}
         </div>
-        <div className="text-xs text-muted-foreground">
+        <div className="text-[11px] text-muted-foreground">
           {w.keys(keys)} · {w.models(models)}
           {t.errors ? ` · ${w.errors(t.errors)}` : ""}
         </div>
 
-        <Spark values={spark} color="var(--primary)" className="mt-2 w-full" height={32} />
+        <Spark values={spark} color="var(--primary)" className="mt-1.5 w-full" height={26} />
 
         {fc && fc.value > 0 && (
-          <div className="mt-1 text-xs">
+          <div className="mt-1 text-[11px]">
             {w.forecast} <b className="font-semibold">{F(fc.value)}</b>
             {fc.thin && <span className="text-muted-foreground">（{w.forecastThin}）</span>}
           </div>
@@ -122,7 +123,7 @@ function WinCard({ win }: { win: Win }) {
               <Progress value={Math.min(100, (fc.sofar / budget) * 100)} className={cn("h-1.5", fc.value / budget > 1 && "[&>*]:bg-destructive", fc.value / budget > 0.85 && fc.value / budget <= 1 && "[&>*]:bg-up")} />
               <i className="absolute -top-1 h-3.5 w-0.5 bg-foreground/60" style={{ left: `${Math.min(100, (fc.value / budget) * 100)}%` }} />
             </div>
-            <div className="mt-1 text-xs text-muted-foreground">
+            <div className="mt-1 text-[11px] text-muted-foreground">
               {w.budgetUsed} {pct(fc.sofar / budget, 0)} · {w.budgetPace} {pct(fc.value / budget, 0)} / {F(budget)}
             </div>
           </div>

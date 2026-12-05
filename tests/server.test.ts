@@ -113,6 +113,7 @@ describe("the service", () => {
       const lines = csv.replace(/^\uFEFF/, "").trim().split("\n");
       expect(lines[0]).toBe("window,level,id,name,parent,calls,errors,total_tokens,input,output,cache_read,cache_write,cost_usd,unpriced");
       expect(lines.some((l) => l.startsWith("today,key,k1,team,,1,0,1100,10,5,1000,85,"))).toBe(true);
+      expect(lines.some((l) => /^\d{4}-\d{2}-\d{2}\.\.\d{4}-\d{2}-\d{2},key,k1,/.test(l))).toBe(true);
       expect(lines.some((l) => l.startsWith("month,child,p/m,m,k1,"))).toBe(true);
     } finally {
       await s.close();
@@ -142,8 +143,37 @@ describe("the service", () => {
     }
   });
 
+  test("each range is its own answer; a bad range reads 30 days", async () => {
+    const s = await serve();
+    try {
+      const { token } = await tokenOf(s.base);
+      const get = async (q: string) => (await fetch(`${s.base}/api/usage?${q}`, { headers: { "x-key-usage-token": token } })).json();
+      expect((await get("range=today")).range.preset).toBe("today");
+      expect((await get("range=90d")).range.days).toBe(90);
+      expect((await get("range=all")).range.prev).toBeNull();
+      const c = await get("range=custom&from=2026-01-02&to=2026-01-01");
+      expect(c.range).toMatchObject({ preset: "custom", fromDay: "2026-01-01", toDay: "2026-01-02" });
+      expect((await get("range=bogus")).range.preset).toBe("30d");
+      expect((await get("range=custom&from=nope")).range.preset).toBe("30d");
+    } finally {
+      await s.close();
+    }
+  });
+
+  test("the bridge offers image.copy and image.save", async () => {
+    const s = await serve();
+    try {
+      const js = await (await fetch(`${s.base}/bridge.js`)).text();
+      expect(js).toContain('"image.copy"');
+      expect(js).toContain('"image.save"');
+    } finally {
+      await s.close();
+    }
+  });
+
   test("cleanPrefs keeps only known, valid choices", () => {
-    expect(cleanPrefs({ trendRange: "month", trendBy: "parts", sortWin: "x", units: "zh" })).toEqual({ trendRange: "month", trendBy: "parts", units: "zh" });
+    expect(cleanPrefs({ range: "90d", rangeFrom: "2026-01-01", rangeTo: "bad", trendBy: "parts", trendCum: true, sortWin: "range", units: "zh" })).toEqual({ range: "90d", rangeFrom: "2026-01-01", trendBy: "parts", trendCum: true, sortWin: "range", units: "zh" });
+    expect(cleanPrefs({ range: "forever", sortWin: "x" })).toEqual({});
     expect(cleanPrefs(null)).toEqual({});
     expect(cleanPrefs({ budget: [] })).toEqual({});
   });

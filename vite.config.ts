@@ -32,6 +32,7 @@ export default defineConfig({
     // one script and one stylesheet: a sandboxed frame with a strict CSP
     // loads fewer, larger files more reliably
     cssCodeSplit: false,
+    chunkSizeWarningLimit: 1200,
     modulePreload: false,
     rollupOptions: { output: { manualChunks: undefined, entryFileNames: "assets/app.js", assetFileNames: "assets/[name][extname]" } },
   },
