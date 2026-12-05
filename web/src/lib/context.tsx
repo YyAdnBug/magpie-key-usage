@@ -3,7 +3,7 @@
 // ranking of its dimension, so a key keeps its colour across charts).
 import { createContext, useContext } from "react";
 import { fmtOf, type Fmt } from "@shared/format";
-import type { Dim, Metric, Prefs, RangeSpec, Usage, YearInfo } from "@shared/types";
+import type { Dim, Filter, Metric, Prefs, RangeSpec, Row, Usage, YearInfo } from "@shared/types";
 import type { Kind } from "@/print/draw";
 import { OTHER, PALETTE } from "@/charts/common";
 import type { Words } from "./i18n";
@@ -23,7 +23,14 @@ export interface Ctx {
   setLive: (on: boolean) => void;
   openPrint: (kind: Kind) => void;
   openRecap: () => void;
+  openTool: (tool: Tool) => void;
+  filter: Filter;
+  setFilter: (f: Filter) => void;
+  // every key and model, whatever the filter (from the last unfiltered read)
+  options: { key: Row[]; model: Row[] };
 }
+
+export type Tool = "compare" | "bills" | "shortcuts" | "digest";
 
 export const UsageCtx = createContext<Ctx | null>(null);
 

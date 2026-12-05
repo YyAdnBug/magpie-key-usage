@@ -1,8 +1,5 @@
 // The printouts: a preview of the picked range — all of it, or one key
-// and/or one model — and buttons to save it as a PNG or copy it. Inside
-// Magpie the frame can't download or write the clipboard itself, so it asks
-// Magpie (image.save puts it in Downloads, image.copy on the clipboard);
-// opened on its own, the browser does it.
+// and/or one model — and buttons to save it as a PNG or copy it (save.ts).
 import { useEffect, useMemo, useState } from "react";
 import { Check, Copy, Download, Loader2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -17,18 +14,15 @@ import type { Row, Usage } from "@shared/types";
 import { printout } from "./data";
 import { draw, type Kind } from "./draw";
 import { KINDS } from "./kinds";
+import { copyPng, savePng } from "./save";
 
 const ALL = "__all";
-
-function blobOf(c: HTMLCanvasElement): Promise<Blob> {
-  return new Promise((resolve, reject) => c.toBlob((b) => (b ? resolve(b) : reject(new Error("no PNG"))), "image/png"));
-}
 
 // rows with tokens in the range first, then the rest the page knows
 const ranked = (rows: Row[]) => [...rows].sort((a, b) => totalTokens(b.windows.range) - totalTokens(a.windows.range));
 
 export function PrintDialog({ open, onOpenChange, initial }: { open: boolean; onOpenChange: (o: boolean) => void; initial: Kind }) {
-  const { u, w, f, range } = useCtx();
+  const { u, w, f, range, filter, options } = useCtx();
   const [kind, setKind] = useState<Kind>(initial);
   const [key, setKey] = useState(ALL);
   const [model, setModel] = useState(ALL);
@@ -37,24 +31,28 @@ export function PrintDialog({ open, onOpenChange, initial }: { open: boolean; on
   const [url, setUrl] = useState("");
   const [msg, setMsg] = useState("");
   const [canvas, setCanvas] = useState<HTMLCanvasElement | null>(null);
+  // opens on the page's own "only", if any
   useEffect(() => {
-    if (open) setKind(initial);
-  }, [open, initial]);
+    if (!open) return;
+    setKind(initial);
+    setKey(filter.key ?? ALL);
+    setModel(filter.model ?? ALL);
+  }, [open, initial, filter.key, filter.model]);
 
-  const keys = ranked(u.dimensions.key);
+  const keys = ranked(options.key.length ? options.key : u.dimensions.key);
   const keyRow = keys.find((r) => r.id === key);
-  const models = ranked(keyRow ? keyRow.children ?? [] : u.dimensions.model);
+  const models = ranked(keyRow ? keyRow.children ?? [] : options.model.length ? options.model : u.dimensions.model);
   // a model the new key never used is dropped
   const pickKey = (id: string) => {
     setKey(id);
     const row = keys.find((r) => r.id === id);
-    if (model !== ALL && !(row ? row.children ?? [] : u.dimensions.model).some((m) => m.id === model)) setModel(ALL);
+    if (model !== ALL && !(row ? row.children ?? [] : options.model).some((m) => m.id === model)) setModel(ALL);
   };
 
   // a key or model asks the service for the range narrowed to it
   useEffect(() => {
     if (!open) return;
-    if (key === ALL && model === ALL) {
+    if ((key === ALL ? undefined : key) === u.filter?.key && (model === ALL ? undefined : model) === u.filter?.model) {
       setNarrow(null);
       return;
     }
@@ -67,10 +65,12 @@ export function PrintDialog({ open, onOpenChange, initial }: { open: boolean; on
     return () => {
       gone = true;
     };
-  }, [open, key, model, range, w]);
+  }, [open, key, model, range, w, u.filter?.key, u.filter?.model]);
 
   const only = [keyRow ? rowLabel(keyRow, w).name : "", model !== ALL ? models.find((m) => m.id === model)?.label ?? "" : ""].filter(Boolean).join(" · ");
-  const src = key === ALL && model === ALL ? u : narrow;
+  // the page's data when it is narrowed the same way already
+  const same = (key === ALL ? undefined : key) === u.filter?.key && (model === ALL ? undefined : model) === u.filter?.model;
+  const src = same ? u : narrow;
   const data = useMemo(() => (src ? printout(src, w, f, only) : null), [src, w, f, only]);
   const dark = document.documentElement.classList.contains("dark");
   const accent = getComputedStyle(document.documentElement).getPropertyValue("--primary").trim() || "#4f46e5";
@@ -101,40 +101,10 @@ export function PrintDialog({ open, onOpenChange, initial }: { open: boolean; on
   const name = `magpie-${kind}-${u.range.fromDay}${u.range.toDay !== u.range.fromDay ? `_${u.range.toDay}` : ""}${slug}`;
 
   const save = async () => {
-    if (!canvas) return;
-    const png = await blobOf(canvas);
-    try {
-      if (window.magpie?.inFrame && window.magpie.image) {
-        const r = await window.magpie.image.save(png, name);
-        setMsg(r?.path ? `${w.savedTo}: ${r.path}` : w.savedTo);
-        return;
-      }
-    } catch {
-      // an older Magpie: fall back to the browser
-    }
-    const a = document.createElement("a");
-    a.href = URL.createObjectURL(png);
-    a.download = `${name}.png`;
-    document.body.append(a);
-    a.click();
-    a.remove();
-    setMsg(w.savedTo);
+    if (canvas) setMsg(await savePng(canvas, name, w));
   };
-
   const copy = async () => {
-    if (!canvas) return;
-    const png = await blobOf(canvas);
-    try {
-      if (window.magpie?.inFrame && window.magpie.image) {
-        await window.magpie.image.copy(png);
-        setMsg(w.copied);
-        return;
-      }
-      await navigator.clipboard.write([new ClipboardItem({ "image/png": png })]);
-      setMsg(w.copied);
-    } catch (e) {
-      setMsg(`${w.failed}: ${(e as Error).message}`);
-    }
+    if (canvas) setMsg(await copyPng(canvas, w));
   };
 
   const k = KINDS.find((x) => x.kind === kind) ?? KINDS[0];

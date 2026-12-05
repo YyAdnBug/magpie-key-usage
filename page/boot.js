@@ -54,6 +54,7 @@
   setTimeout(() => {
     const remote = !/^(127\.0\.0\.1|localhost|\[::1\])$/.test(location.hostname) && location.protocol !== "file:";
     document.getElementById("said").textContent = w.stopped(port, remote || Boolean(service));
+    document.getElementById("bars")?.classList.add("stopped");
     const r = document.getElementById("retry");
     r.hidden = false;
   }, 6000);

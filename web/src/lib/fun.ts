@@ -1,8 +1,8 @@
 // The playful numbers, with no React: badges from the year, the range "for
 // scale", the recap's persona and the health check-up. Tested directly.
-import { cacheHitRate, seriesOf, totalTokens } from "@shared/metrics";
+import { cacheHitRate, metricOf, seriesOf, totalTokens } from "@shared/metrics";
 import { compact, money, pct, type Fmt } from "@shared/format";
-import type { DayStat, Totals, Usage, YearStats } from "@shared/types";
+import type { DayStat, Row, Totals, Usage, YearStats } from "@shared/types";
 import type { Words } from "./i18n";
 
 // ---- badges ----------------------------------------------------------------
@@ -99,6 +99,62 @@ export function forScale(t: Totals, f: Fmt, w: Words): { id: ScaleId; text: stri
   ];
   // nothing rounds to nothing
   return all.filter(([, text]) => !/≈ 0(?![\d.])|的 0%|of 0%/.test(text)).map(([id, text]) => ({ id, text }));
+}
+
+// ---- the key leaderboard ---------------------------------------------------------
+
+export type BoardBy = "total" | "calls" | "cost" | "errors";
+
+const boardValue = (t: Totals, by: BoardBy) => (by === "errors" ? t.errors : metricOf(t, by));
+
+export interface Standing {
+  row: Row;
+  rank: number;
+  value: number;
+  share: number; // of every key's
+  lead: number; // value / the leader's, for the bar
+  prevRank: number | null; // null: none in the span before
+  prev: number;
+  topModel: string;
+  models: number;
+  hit: number | null;
+  series: number[]; // the range point by point, up to now
+}
+
+// The gateway keys ranked over the picked range, each against its place in
+// the span before it.
+export function leaderboard(u: Usage, by: BoardBy): Standing[] {
+  // by errors: every key with calls, the ones without errors last
+  const live = u.dimensions.key.filter((r) => (by === "errors" ? r.windows.range.calls : boardValue(r.windows.range, by)) > 0);
+  const rank = (rows: Row[], v: (r: Row) => number) =>
+    new Map(
+      [...rows]
+        .filter((r) => v(r) > 0)
+        .sort((a, b) => v(b) - v(a))
+        .map((r, i) => [r.id, i + 1]),
+    );
+  const before = rank(u.dimensions.key, (r) => boardValue(r.prev, by));
+  const sorted = [...live].sort((a, b) => boardValue(b.windows.range, by) - boardValue(a.windows.range, by) || b.windows.range.calls - a.windows.range.calls);
+  const total = sorted.reduce((a, r) => a + boardValue(r.windows.range, by), 0);
+  const top = sorted.length ? boardValue(sorted[0].windows.range, by) : 0;
+  const upto = Math.min(u.range.buckets.length, u.range.nowIndex + 1);
+  return sorted.map((row, i) => {
+    const value = boardValue(row.windows.range, by);
+    const kids = (row.children ?? []).filter((c) => totalTokens(c.windows.range) > 0).sort((a, b) => totalTokens(b.windows.range) - totalTokens(a.windows.range));
+    return {
+      row,
+      rank: i + 1,
+      value,
+      share: total ? value / total : 0,
+      lead: top ? value / top : 0,
+      prevRank: before.get(row.id) ?? null,
+      prev: boardValue(row.prev, by),
+      topModel: kids[0]?.label ?? "",
+      models: kids.length,
+      hit: cacheHitRate(row.windows.range),
+      series: (by === "errors" ? (u.range.by.key[row.id]?.errors ?? []) : seriesOf(u.range.by.key[row.id], by, u.range.buckets.length)).slice(0, upto),
+    };
+  });
 }
 
 // ---- the recap ----------------------------------------------------------------

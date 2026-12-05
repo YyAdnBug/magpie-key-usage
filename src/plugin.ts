@@ -20,6 +20,8 @@ export default {
       timeZone: str(options?.timeZone, "auto"),
       allowHosts: str(options?.allowHosts),
       trustProxy: options?.trustProxy !== false,
+      digestWebhook: str(options?.digestWebhook),
+      digestTime: str(options?.digestTime, "09:00"),
     };
     const key = JSON.stringify(opts);
     if (!started || startedKey !== key) {

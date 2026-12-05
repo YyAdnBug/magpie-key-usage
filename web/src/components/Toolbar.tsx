@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Check, Download, PartyPopper, Printer, RefreshCw, Settings2, Wallet } from "lucide-react";
+import { ArrowLeftRight, Check, Download, FileStack, Keyboard, PartyPopper, Printer, RefreshCw, Send, Settings2, Wallet } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuRadioGroup, DropdownMenuRadioItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
@@ -11,18 +11,20 @@ import { exportCSV } from "@/lib/api";
 import { KINDS } from "@/print/kinds";
 import { useCtx } from "@/lib/context";
 import { cn } from "@/lib/utils";
-import { parseAmount } from "@shared/format";
+import { compact, money, parseAmount } from "@shared/format";
+import { totalTokens } from "@shared/metrics";
+import { rowLabel } from "@/lib/model";
 import { METRICS, type Metric, type Prefs } from "@shared/types";
 
 export function Toolbar({ onRefresh }: { onRefresh: () => void }) {
-  const { u, w, metric, prefs, setPrefs, range, loading, live, setLive, openPrint, openRecap } = useCtx();
+  const { u, w, metric, prefs, setPrefs, range, loading, live, setLive, openPrint, openRecap, openTool, filter } = useCtx();
   const [budget, setBudget] = useState(false);
   const [csv, setCsv] = useState<string | null>(null);
   const hints: Partial<Record<Metric, string>> = { total: w.m_total_hint, io: w.m_io_hint };
   const auto = u.display.chineseUnits ? w.unitsZh : w.unitsEn;
 
   const doExport = async () => {
-    const text = await exportCSV(prefs.dim ?? "key", range);
+    const text = await exportCSV(prefs.dim ?? "key", range, filter);
     try {
       const a = document.createElement("a");
       a.href = URL.createObjectURL(new Blob(["\uFEFF" + text], { type: "text/csv;charset=utf-8" }));
@@ -67,6 +69,10 @@ export function Toolbar({ onRefresh }: { onRefresh: () => void }) {
         <PartyPopper />
         {w.wrapped}
       </Button>
+      <Button variant="outline" size="sm" onClick={() => openTool("compare")}>
+        <ArrowLeftRight />
+        {w.compare}
+      </Button>
 
       <DropdownMenu>
         <DropdownMenuTrigger asChild>
@@ -83,6 +89,10 @@ export function Toolbar({ onRefresh }: { onRefresh: () => void }) {
             </DropdownMenuItem>
           ))}
           <DropdownMenuSeparator />
+          <DropdownMenuItem onSelect={() => openTool("bills")}>
+            <FileStack />
+            {w.bills}
+          </DropdownMenuItem>
           <DropdownMenuItem onSelect={() => void doExport()}>
             <Download />
             {w.export}
@@ -107,6 +117,16 @@ export function Toolbar({ onRefresh }: { onRefresh: () => void }) {
             <DropdownMenuRadioItem value="en">{w.unitsEn}</DropdownMenuRadioItem>
             <DropdownMenuRadioItem value="zh">{w.unitsZh}</DropdownMenuRadioItem>
           </DropdownMenuRadioGroup>
+          <DropdownMenuSeparator />
+          <DropdownMenuItem onSelect={() => openTool("digest")}>
+            <Send />
+            {w.digest}
+          </DropdownMenuItem>
+          <DropdownMenuItem onSelect={() => openTool("shortcuts")}>
+            <Keyboard />
+            {w.shortcuts}
+            <span className="ml-auto text-xs text-muted-foreground">?</span>
+          </DropdownMenuItem>
         </DropdownMenuContent>
       </DropdownMenu>
 
@@ -166,16 +186,19 @@ function CopyButton({ text }: { text: string }) {
 }
 
 // No <form>: Magpie's frame is sandboxed without allow-forms, where a submit
-// never fires. Save on the button, and on Enter in either field.
+// never fires. Save on the button, and on Enter in any field.
 function BudgetDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (o: boolean) => void }) {
-  const { w, prefs, setPrefs } = useCtx();
+  const { w, f, prefs, setPrefs, options } = useCtx();
+  const [tab, setTab] = useState<"all" | "key">("all");
   const [tokens, setTokens] = useState("");
   const [cost, setCost] = useState("");
+  const [perKey, setPerKey] = useState<Record<string, { tokens: string; cost: string }>>({});
   const [bad, setBad] = useState(false);
   const onOpen = (o: boolean) => {
     if (o) {
       setTokens(prefs.budget?.tokens ? String(prefs.budget.tokens) : "");
       setCost(prefs.budget?.cost ? String(prefs.budget.cost) : "");
+      setPerKey(Object.fromEntries(Object.entries(prefs.keyBudgets ?? {}).map(([id, b]) => [id, { tokens: b.tokens ? String(b.tokens) : "", cost: b.cost ? String(b.cost) : "" }])));
       setBad(false);
     }
     onOpenChange(o);
@@ -183,8 +206,16 @@ function BudgetDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (o:
   const save = () => {
     const t = parseAmount(tokens);
     const c = parseAmount(cost);
-    if (Number.isNaN(t) || Number.isNaN(c)) return setBad(true);
-    setPrefs({ budget: { ...(t > 0 ? { tokens: t } : {}), ...(c > 0 ? { cost: c } : {}) } });
+    const kb: NonNullable<Prefs["keyBudgets"]> = {};
+    let wrong = Number.isNaN(t) || Number.isNaN(c);
+    for (const [id, v] of Object.entries(perKey)) {
+      const kt = parseAmount(v.tokens);
+      const kc = parseAmount(v.cost);
+      if (Number.isNaN(kt) || Number.isNaN(kc)) wrong = true;
+      else if (kt > 0 || kc > 0) kb[id] = { ...(kt > 0 ? { tokens: kt } : {}), ...(kc > 0 ? { cost: kc } : {}) };
+    }
+    if (wrong) return setBad(true);
+    setPrefs({ budget: { ...(t > 0 ? { tokens: t } : {}), ...(c > 0 ? { cost: c } : {}) }, keyBudgets: kb });
     onOpenChange(false);
   };
   const enter = (e: React.KeyboardEvent) => {
@@ -193,26 +224,64 @@ function BudgetDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (o:
       save();
     }
   };
+  const setOne = (id: string, part: "tokens" | "cost", v: string) => setPerKey({ ...perKey, [id]: { ...(perKey[id] ?? { tokens: "", cost: "" }), [part]: v } });
   return (
     <Dialog open={open} onOpenChange={onOpen}>
-      <DialogContent className="sm:max-w-md" onOpenAutoFocus={() => onOpen(true)}>
+      <DialogContent className={cn(tab === "key" ? "sm:max-w-2xl" : "sm:max-w-md")} onOpenAutoFocus={() => onOpen(true)}>
         <DialogHeader>
           <DialogTitle>{w.budgetTitle}</DialogTitle>
-          <DialogDescription>{w.budgetHint}</DialogDescription>
+          <DialogDescription>{tab === "all" ? w.budgetHint : w.budgetByKeyHint}</DialogDescription>
         </DialogHeader>
-        <div className="grid gap-3">
-          <div className="grid gap-1.5">
-            <Label htmlFor="b-tokens">{w.budgetTokens}</Label>
-            <Input id="b-tokens" value={tokens} onChange={(e) => setTokens(e.target.value)} onKeyDown={enter} inputMode="decimal" autoComplete="off" />
+        <Tabs value={tab} onValueChange={(v) => setTab(v as "all" | "key")}>
+          <TabsList>
+            <TabsTrigger value="all">{w.budgetAll}</TabsTrigger>
+            <TabsTrigger value="key">{w.budgetByKey}</TabsTrigger>
+          </TabsList>
+        </Tabs>
+        {tab === "all" ? (
+          <div className="grid gap-3">
+            <div className="grid gap-1.5">
+              <Label htmlFor="b-tokens">{w.budgetTokens}</Label>
+              <Input id="b-tokens" value={tokens} onChange={(e) => setTokens(e.target.value)} onKeyDown={enter} inputMode="decimal" autoComplete="off" />
+            </div>
+            <div className="grid gap-1.5">
+              <Label htmlFor="b-cost">{w.budgetCost}</Label>
+              <Input id="b-cost" value={cost} onChange={(e) => setCost(e.target.value)} onKeyDown={enter} inputMode="decimal" autoComplete="off" />
+            </div>
           </div>
-          <div className="grid gap-1.5">
-            <Label htmlFor="b-cost">{w.budgetCost}</Label>
-            <Input id="b-cost" value={cost} onChange={(e) => setCost(e.target.value)} onKeyDown={enter} inputMode="decimal" autoComplete="off" />
+        ) : (
+          <div className="max-h-[50vh] overflow-auto rounded-md border">
+            <div className="sticky top-0 z-10 grid grid-cols-[minmax(0,1fr)_120px_130px_110px] gap-2 border-b bg-background px-3 py-1.5 text-[11px] text-muted-foreground">
+              <span>{w.key}</span>
+              <span className="text-right">{w.budgetMonthUsed}</span>
+              <span>{w.budgetTokens.split(/[（(]/)[0]}</span>
+              <span>{w.budgetCost}</span>
+            </div>
+            {options.key.map((r) => (
+              <div key={r.id} className="grid grid-cols-[minmax(0,1fr)_120px_130px_110px] items-center gap-2 border-b px-3 py-1.5 last:border-0">
+                <span className="truncate text-xs font-medium" title={r.id}>
+                  {rowLabel(r, w).name}
+                </span>
+                <span className="text-right text-[11px] text-muted-foreground tabular-nums">
+                  {compact(totalTokens(r.windows.month), f)} · {money(r.windows.month.cost, f)}
+                </span>
+                <Input className="h-7 text-xs" placeholder="—" value={perKey[r.id]?.tokens ?? ""} onChange={(e) => setOne(r.id, "tokens", e.target.value)} onKeyDown={enter} inputMode="decimal" autoComplete="off" aria-label={`${rowLabel(r, w).name} ${w.budgetTokens}`} />
+                <Input className="h-7 text-xs" placeholder="—" value={perKey[r.id]?.cost ?? ""} onChange={(e) => setOne(r.id, "cost", e.target.value)} onKeyDown={enter} inputMode="decimal" autoComplete="off" aria-label={`${rowLabel(r, w).name} ${w.budgetCost}`} />
+              </div>
+            ))}
           </div>
-          {bad && <p className="text-sm text-destructive">{w.budgetBad}</p>}
-        </div>
+        )}
+        {bad && <p className="text-sm text-destructive">{w.budgetBad}</p>}
         <DialogFooter className="sm:justify-between">
-          <Button variant="ghost" onClick={() => { setTokens(""); setCost(""); }}>
+          <Button
+            variant="ghost"
+            onClick={() => {
+              if (tab === "all") {
+                setTokens("");
+                setCost("");
+              } else setPerKey({});
+            }}
+          >
             {w.clear}
           </Button>
           <div className="flex gap-2">

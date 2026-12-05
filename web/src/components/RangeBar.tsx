@@ -3,6 +3,7 @@
 // the page scrolls, since every panel below follows it.
 import { Loader2 } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
+import { FilterPicker } from "@/components/FilterPicker";
 import { RangePicker } from "@/components/RangePicker";
 import { useCtx } from "@/lib/context";
 import { delta, deltaText, prevName, rangeName } from "@/lib/model";
@@ -27,6 +28,7 @@ export function RangeBar() {
         <div className="flex items-center gap-2">
           <span className="text-xs font-semibold">{w.range}</span>
           <RangePicker />
+          <FilterPicker />
           <Loader2 className={cn("size-3.5 animate-spin text-muted-foreground", !loading && "invisible")} />
         </div>
         <div className="ml-auto flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">

@@ -10,8 +10,9 @@ import { cumulative, delta, deltaText, filterRows, insights, monthForecast, prev
 import type { RangeSpec } from "../src/shared/types";
 import { printout } from "../web/src/print/data";
 import { code } from "../web/src/print/more";
-import { badges, duration, forScale, health, nice, persona, swing } from "../web/src/lib/fun";
+import { badges, duration, forScale, health, leaderboard, nice, persona, swing } from "../web/src/lib/fun";
 import { year } from "../src/fun";
+import { budgetAlerts, facts, savings, shifts, upstreamAlerts } from "../web/src/lib/tools";
 
 const TZ = "Asia/Tokyo";
 const NOW = at(2026, 12, 4, TZ, 23);
@@ -216,10 +217,89 @@ describe("the fun parts", () => {
     expect(code("gpt-6.1")).toBe("G61");
   });
 
+  test("the key leaderboard: ranked, shares, and moves against the span before", () => {
+    const calls = [
+      // this week: beta ahead of alpha; gamma is new
+      mk(t(12, 3), { callerKeyId: "a", callerKeyName: "alpha", input: 1000 }),
+      mk(t(12, 3), { callerKeyId: "b", callerKeyName: "beta", input: 5000, model: "m2" }),
+      mk(t(12, 4), { callerKeyId: "b", callerKeyName: "beta", input: 5000 }),
+      mk(t(12, 4), { callerKeyId: "c", callerKeyName: "gamma", input: 10 }),
+      // the week before: alpha ahead of beta
+      mk(t(11, 25), { callerKeyId: "a", callerKeyName: "alpha", input: 9000 }),
+      mk(t(11, 25), { callerKeyId: "b", callerKeyName: "beta", input: 100 }),
+    ];
+    const b = leaderboard(usage(calls, { preset: "7d" }), "total");
+    expect(b.map((s) => s.row.id)).toEqual(["b", "a", "c"]);
+    expect(b[0]).toMatchObject({ rank: 1, prevRank: 2, models: 2, lead: 1 });
+    expect(b[1]).toMatchObject({ rank: 2, prevRank: 1 });
+    expect(b[2].prevRank).toBeNull();
+    expect(b.reduce((a, s) => a + s.share, 0)).toBeCloseTo(1);
+    expect(b[0].series).toHaveLength(7);
+    expect(leaderboard(usage(calls, { preset: "7d" }), "calls").map((s) => s.row.id)[0]).toBe("b");
+    // by errors: every key with calls, the failing ones first
+    const failing = [...calls, mk(t(12, 4), { callerKeyId: "c", callerKeyName: "gamma", failed: true }), mk(t(12, 4), { callerKeyId: "c", callerKeyName: "gamma", failed: true })];
+    const e = leaderboard(usage(failing, { preset: "7d" }), "errors");
+    expect(e.map((s) => [s.row.id, s.value])).toEqual([["c", 2], ["b", 0], ["a", 0]]);
+    expect(e[0].share).toBe(1);
+  });
+
   test("a single day's insights say how late it went, not its busiest hour twice", () => {
     const u1 = usage([mk(t(12, 4, 9)), mk(t(12, 4, 2))], { preset: "today" });
     const ids = insights(u1, "total", f, en).map((i) => i.id);
     expect(ids).toContain("latest");
     expect(ids).not.toContain("peak");
+  });
+});
+
+describe("the practical tools", () => {
+  const f = fmtOf({ chineseUnits: false, currency: "usd", rate: 1 });
+
+  test("budget alerts: over, near, and on pace to go over", () => {
+    const calls = [
+      mk(t(12, 2), { callerKeyId: "over", callerKeyName: "over", cost: 60 }),
+      mk(t(12, 2), { callerKeyId: "near", callerKeyName: "near", cost: 42 }),
+      mk(t(12, 2), { callerKeyId: "pace", callerKeyName: "pace", cost: 20 }),
+      mk(t(12, 2), { callerKeyId: "fine", callerKeyName: "fine", cost: 1 }),
+    ];
+    const u = usage(calls, { preset: "month" });
+    const a = budgetAlerts(u, { keyBudgets: { over: { cost: 50 }, near: { cost: 50 }, pace: { cost: 50 }, fine: { cost: 50 } } }, en);
+    expect(a.map((x) => [x.id, x.level])).toEqual([
+      ["budget:over", "bad"],
+      ["budget:near", "warn"],
+      ["budget:pace", "warn"], // 40% by the 4th 23:00 of 31 days: ~5× by the end
+    ]);
+    expect(a[0].text).toBe("over is over its monthly budget: 120% used");
+  });
+
+  test("an upstream failing a fifth of today's calls", () => {
+    const calls = Array.from({ length: 10 }, (_, i) => mk(t(12, 4, 10), { account: "bad@x", failed: i < 3 }));
+    const a = upstreamAlerts(usage(calls, { preset: "today" }), en);
+    expect(a).toHaveLength(1);
+    expect(a[0].text).toBe("bad@x failed 30% of today's calls (3 of 10)");
+  });
+
+  test("ways to save: a dear model with a cheap one in use, and a cold cache", () => {
+    const calls = [
+      // alpha pays $10 / 1M on "dear", beta $1 / 1M on "cheap"
+      ...Array.from({ length: 5 }, () => mk(t(12, 4), { callerKeyId: "a", callerKeyName: "alpha", model: "dear", input: 100_000, output: 0, cacheRead: 0, cost: 1 })),
+      ...Array.from({ length: 5 }, () => mk(t(12, 4), { callerKeyId: "b", callerKeyName: "beta", model: "cheap", input: 0, output: 0, cacheRead: 100_000, cost: 0.1 })),
+    ];
+    const list = savings(usage(calls, { preset: "today" }), f, en);
+    const model = list.find((x) => x.id.startsWith("model:a"));
+    expect(model?.save).toBeCloseTo(4.5);
+    expect(model?.text).toContain("on cheap ($1.00 / 1M)");
+    expect(list.some((x) => x.id === "cache:a")).toBe(true); // alpha's prompt is all fresh
+    expect(list.some((x) => x.id === "cache:b")).toBe(false);
+    expect(list[0].save).toBeGreaterThanOrEqual(list[list.length - 1].save);
+  });
+
+  test("two spans side by side: facts and the biggest moves", () => {
+    const calls = [mk(t(12, 4), { callerKeyId: "a" }), mk(t(12, 3), { callerKeyId: "b", input: 5000 }), mk(t(12, 3), { callerKeyId: "a", failed: true })];
+    const today = usage(calls, { preset: "today" });
+    const fa = facts(today.totals.range);
+    expect(fa).toMatchObject({ calls: 1, tokens: 1110, errorRate: 0, perCall: 1110 });
+    const m = shifts(today.dimensions.key, today.dimensions.key, "total", en, "prev");
+    expect(m.map((x) => x.id)).toEqual(["b", "a"]);
+    expect(m[0]).toMatchObject({ a: 0, b: 6010, diff: -6010 });
   });
 });

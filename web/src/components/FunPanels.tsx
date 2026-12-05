@@ -1,18 +1,18 @@
 // The range "for scale" — tokens as books, reading time and coffee — and
-// its hall of fame: the dearest and the biggest calls.
+// the key leaderboard.
 import { useState } from "react";
-import { BookOpen, Clock, Coffee, Globe, Keyboard, Library, MessageSquare, PenLine, Shuffle, type LucideIcon } from "lucide-react";
+import { BookOpen, Clock, Coffee, Crown, Wallet, Globe, Keyboard, Library, MessageSquare, PenLine, Shuffle, type LucideIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { useCtx } from "@/lib/context";
-import { forScale, type ScaleId } from "@/lib/fun";
-import { labelOf, rangeName } from "@/lib/model";
+import { Spark } from "@/charts/Spark";
+import { forScale, leaderboard, type BoardBy, type ScaleId, type Standing } from "@/lib/fun";
+import { budgetUse } from "@/lib/tools";
+import { delta, deltaText, prevName, rangeName, rowLabel } from "@/lib/model";
 import { cn } from "@/lib/utils";
-import { compact, money } from "@shared/format";
-import type { RecentCall } from "@shared/types";
-import { md } from "@shared/zone";
+import { compact, full, money, pct } from "@shared/format";
+import { totalTokens } from "@shared/metrics";
 
 const Sub = ({ children }: { children: React.ReactNode }) => <span className="ml-1.5 text-[11px] font-normal text-muted-foreground">· {children}</span>;
 
@@ -62,66 +62,141 @@ export function FunFacts() {
 
 const MEDALS = ["bg-amber-400 text-amber-950", "bg-slate-300 text-slate-800", "bg-orange-300 text-orange-950"];
 
-export function HallOfFame() {
-  const { u, w, f, color } = useCtx();
-  const [by, setBy] = useState<"cost" | "tokens">("cost");
-  const h = u.range.highlights;
-  const list: RecentCall[] = (by === "cost" ? h?.topCost : h?.topTokens) ?? [];
-  const zone = u.timeZone;
-  const when = (iso: string) => {
-    const d = new Date(iso);
-    const day = new Intl.DateTimeFormat("en-CA", { timeZone: zone }).format(d);
-    return `${md(day)} ${new Intl.DateTimeFormat("en-GB", { timeZone: zone, hour: "2-digit", minute: "2-digit" }).format(d)}`;
-  };
+// The gateway keys ranked over the picked range: by tokens, calls or cost,
+// each with its share, its change and its move against the span before.
+export function KeyBoard() {
+  const { u, w, f, color, prefs, setPrefs } = useCtx();
+  const by: BoardBy = prefs.boardBy ?? "total";
+  const setBy = (v: BoardBy) => setPrefs({ boardBy: v });
+  const list = leaderboard(u, by);
+  const show = (v: number) => (by === "cost" ? money(v, f) : by === "calls" || by === "errors" ? full(v) : compact(v, f));
+  const name = (s: Standing) => rowLabel(s.row, w).name;
+  const lead =
+    by === "errors"
+      ? list[0]?.value
+        ? w.mostErrors(name(list[0]), list[0].value, pct(list[0].value / Math.max(1, list[0].row.windows.range.calls), 1))
+        : list.length
+          ? w.noErrors
+          : ""
+      : list.length >= 2 && list[1].value > 0
+      ? w.leadBy(name(list[0]), list[0].value / list[1].value >= 1.95 ? `${(list[0].value / list[1].value).toFixed(1)}×` : pct((list[0].value - list[1].value) / list[1].value, 0))
+      : list.length === 1
+        ? w.onlyOne(name(list[0]))
+        : "";
   return (
     <Card className="gap-2">
       <CardHeader className="flex flex-wrap items-center gap-2">
         <CardTitle className="mr-auto">
-          {w.topCalls}
+          {w.board}
           <Sub>{rangeName(u, w)}</Sub>
         </CardTitle>
         <CardAction>
-          <ToggleGroup type="single" variant="outline" size="sm" value={by} onValueChange={(v) => v && setBy(v as "cost" | "tokens")}>
-            <ToggleGroupItem value="cost">{w.topByCost}</ToggleGroupItem>
-            <ToggleGroupItem value="tokens">{w.topByTokens}</ToggleGroupItem>
+          <ToggleGroup type="single" variant="outline" size="sm" value={by} onValueChange={(v) => v && setBy(v as BoardBy)}>
+            <ToggleGroupItem value="total">{w.byTokens}</ToggleGroupItem>
+            <ToggleGroupItem value="calls">{w.m_calls}</ToggleGroupItem>
+            <ToggleGroupItem value="cost">{w.m_cost}</ToggleGroupItem>
+            <ToggleGroupItem value="errors">{w.byErrors}</ToggleGroupItem>
           </ToggleGroup>
         </CardAction>
       </CardHeader>
-      <CardContent>
+      <CardContent className="grid gap-1.5">
+        {lead && (
+          <div className="flex items-center gap-1.5 text-[11.5px] text-muted-foreground">
+            <Crown className="size-3.5 text-amber-500" />
+            {lead}
+          </div>
+        )}
         {!list.length ? (
           <div className="py-6 text-center text-xs text-muted-foreground">{w.noCalls}</div>
         ) : (
-          <Table className="table-fixed text-[11.5px]">
-            <TableHeader>
-              <TableRow>
-                <TableHead className="w-[34px]">#</TableHead>
-                <TableHead className="w-[86px]">{w.time}</TableHead>
-                <TableHead>{w.key}</TableHead>
-                <TableHead className="hidden w-[30%] sm:table-cell">{w.model}</TableHead>
-                <TableHead className="w-[64px] text-right">{w.tokens}</TableHead>
-                <TableHead className="w-[64px] text-right">{w.cost}</TableHead>
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              {list.map((c, i) => (
-                <TableRow key={`${c.t}${i}`}>
-                  <TableCell>
-                    <span className={cn("grid size-5 place-items-center rounded-full text-[10px] font-bold", MEDALS[i] ?? "bg-muted text-muted-foreground")}>{i + 1}</span>
-                  </TableCell>
-                  <TableCell className="text-muted-foreground tabular-nums">{when(c.t)}</TableCell>
-                  <TableCell className="truncate">
-                    <i className="mr-1.5 inline-block size-2 rounded-full align-middle" style={{ background: color("key", c.key) }} />
-                    {c.key === "none" ? w.noKey : c.keyName || c.key}
-                  </TableCell>
-                  <TableCell className="hidden truncate font-mono text-muted-foreground sm:table-cell">{labelOf(u, "model", c.model, w)}</TableCell>
-                  <TableCell className={cn("text-right tabular-nums", by === "tokens" && "font-semibold")}>{compact(c.input + c.output + c.cacheRead + c.cacheWrite, f)}</TableCell>
-                  <TableCell className={cn("text-right tabular-nums", by === "cost" && "font-semibold")}>{c.cost == null ? "—" : money(c.cost, f)}</TableCell>
-                </TableRow>
-              ))}
-            </TableBody>
-          </Table>
+          <ol className="max-h-[400px] overflow-auto pr-1">
+            {list.map((s) => {
+              const d = delta(s.value, s.prev);
+              const move = s.prevRank == null ? null : s.prevRank - s.rank;
+              const c = color("key", s.row.id);
+              return (
+                <li key={s.row.id} className="grid grid-cols-[26px_minmax(0,1fr)_92px] items-center gap-x-3 border-b py-2 last:border-0">
+                  <span className={cn("grid size-6 place-items-center rounded-full text-[11px] font-bold", MEDALS[s.rank - 1] ?? "bg-muted text-muted-foreground")}>{s.rank}</span>
+                  <div className="min-w-0">
+                    <div className="flex min-w-0 items-center gap-1.5">
+                      <i className="size-2 shrink-0 rounded-full" style={{ background: c }} />
+                      <span className="truncate text-[13px] font-semibold" title={s.row.id}>
+                        {name(s)}
+                      </span>
+                      <span
+                        title={s.prevRank == null ? w.rankNew : w.prevRank(s.prevRank)}
+                        className={cn(
+                          "shrink-0 rounded px-1 text-[10px] font-semibold tabular-nums",
+                          move == null ? "bg-primary/15 text-primary" : move > 0 ? "bg-up/15 text-up" : move < 0 ? "bg-down/15 text-down" : "text-muted-foreground",
+                        )}
+                      >
+                        {move == null ? w.rankNew : move > 0 ? `▲${move}` : move < 0 ? `▼${-move}` : "–"}
+                      </span>
+                      <b className="ml-auto shrink-0 text-[13px] font-semibold tabular-nums">{show(s.value)}</b>
+                    </div>
+                    <div className="mt-1 h-1.5 overflow-hidden rounded-full bg-muted">
+                      <i className="block h-full rounded-full transition-[width] duration-500" style={{ width: `${Math.max(1.5, s.lead * 100)}%`, background: c }} />
+                    </div>
+                    <div className="mt-1 flex flex-wrap gap-x-2.5 text-[11px] text-muted-foreground tabular-nums">
+                      <span>
+                        {w.ofAll} <b className="font-medium text-foreground">{pct(s.share, 1)}</b>
+                      </span>
+                      {by !== "calls" && <span>{w.calls(s.row.windows.range.calls)}</span>}
+                      {by !== "errors" && (
+                        <span className={cn(s.row.windows.range.errors > 0 && "text-destructive")}>
+                          {w.errors(s.row.windows.range.errors)}
+                          {s.row.windows.range.errors > 0 && s.row.windows.range.calls ? (w.lang === "zh" ? `（${pct(s.row.windows.range.errors / s.row.windows.range.calls, 1)}）` : ` (${pct(s.row.windows.range.errors / s.row.windows.range.calls, 1)})`) : ""}
+                        </span>
+                      )}
+                      {by === "errors" && <span>{w.errorRateShort} {pct(s.row.windows.range.calls ? s.row.windows.range.errors / s.row.windows.range.calls : 0, 1)}</span>}
+                      {by !== "cost" && <span>{money(s.row.windows.range.cost, f)}</span>}
+                      {by !== "total" && <span>{compact(totalTokens(s.row.windows.range), f)} Token</span>}
+                      <span>
+                        {w.cacheHit} {pct(s.hit, 0)}
+                      </span>
+                      {s.topModel && (
+                        <span className="min-w-0 truncate font-mono">
+                          {s.topModel}
+                          {s.models > 1 ? ` +${s.models - 1}` : ""}
+                        </span>
+                      )}
+                    </div>
+                    <BudgetLine row={s.row} />
+                  </div>
+                  <div className="grid justify-items-end gap-0.5">
+                    <Spark values={s.series} color={by === "errors" ? "var(--destructive)" : c} className="w-full" height={24} />
+                    <span className={cn("text-[10.5px] font-medium tabular-nums", d?.kind === "up" && "text-up", d?.kind === "down" && "text-down", d?.kind === "new" && "text-primary")} title={prevName(u, w)}>
+                      {u.range.prev ? deltaText(d, w) || "—" : ""}
+                    </span>
+                  </div>
+                </li>
+              );
+            })}
+          </ol>
         )}
       </CardContent>
     </Card>
+  );
+}
+
+// A key's month against its budget, when it has one.
+function BudgetLine({ row }: { row: Standing["row"] }) {
+  const { u, w, f, prefs } = useCtx();
+  const b = prefs.keyBudgets?.[row.id];
+  if (!b) return null;
+  const { used, pace } = budgetUse(u, row, b);
+  const t = row.windows.month;
+  const parts = [b.tokens ? `${compact(totalTokens(t), f)} / ${compact(b.tokens, f)}` : "", b.cost ? `${money(t.cost, f)} / ${money(b.cost, f)}` : ""].filter(Boolean).join(" · ");
+  return (
+    <div className="mt-1 flex items-center gap-2 text-[10.5px] text-muted-foreground tabular-nums">
+      <Wallet className="size-3 shrink-0" />
+      <div className="h-1 w-24 shrink-0 overflow-hidden rounded-full bg-muted">
+        <i className={cn("block h-full rounded-full", used >= 1 ? "bg-destructive" : used >= 0.8 || pace >= 1.1 ? "bg-up" : "bg-down")} style={{ width: `${Math.min(100, used * 100)}%` }} />
+      </div>
+      <span className={cn(used >= 1 && "font-semibold text-destructive", used >= 0.8 && used < 1 && "text-up")}>
+        {w.budgetMonthUsed} {pct(used, 0)}
+      </span>
+      <span className="truncate">{parts}</span>
+    </div>
   );
 }

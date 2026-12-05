@@ -15,11 +15,13 @@ import { homedir } from "node:os";
 import { dirname, extname, join, normalize, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { aggregate, earliestStart } from "./aggregate";
+import { digestText, digestTime, platformOf, sendDigest, validWebhook } from "./digest";
 import { live, liveStart, year, yearStart } from "./fun";
 import { parseRange } from "./range";
 import { csvCell } from "./csv";
 import { readMagpieSettings, resolveDisplay, type DisplayOptions } from "./settings";
-import type { Dim, Filter, LiveInfo, Prefs, RangeSpec, Usage, YearInfo } from "./shared/types";
+import type { Dim, DigestStatus, Filter, LiveInfo, Prefs, RangeSpec, Usage, YearInfo } from "./shared/types";
+import { dayKey, wall } from "./shared/zone";
 import { DIMS, RANGE_PRESETS, WINDOWS } from "./shared/types";
 import { totalTokens } from "./shared/metrics";
 import { loadCalls, type Call, type SourceInfo } from "./source";
@@ -42,6 +44,9 @@ export interface ServerOptions extends DisplayOptions {
   trustProxy?: boolean;
   prefsFile?: string;
   uiDir?: string;
+  // the daily digest: a chat webhook (https) and the time to post, HH:MM
+  digestWebhook?: string;
+  digestTime?: string;
   // tests: calls without running magpie, and settings
   load?: (since: number | "all") => Promise<{ calls: Call[]; source: SourceInfo }>;
   settings?: () => Promise<{ raw: Record<string, unknown>; from: "cli" | "file" | "none" }>;
@@ -64,7 +69,21 @@ const ok = {
   trendBy: (v: unknown) => ["total", "parts", ...DIMS].includes(v as string),
   trendCum: (v: unknown) => typeof v === "boolean",
   units: (v: unknown) => ["auto", "zh", "en"].includes(v as string),
+  live: (v: unknown) => typeof v === "boolean",
+  boardBy: (v: unknown) => ["total", "calls", "cost", "errors"].includes(v as string),
+  healthBy: (v: unknown) => ["upstream", "model"].includes(v as string),
 };
+
+// { tokens?, cost? }, positive numbers only; null for nothing left
+function cleanBudget(raw: unknown): { tokens?: number; cost?: number } | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const b: Record<string, number> = {};
+  for (const m of ["tokens", "cost"]) {
+    const n = Number((raw as Record<string, unknown>)[m]);
+    if (Number.isFinite(n) && n > 0) b[m] = n;
+  }
+  return b;
+}
 
 // ?key=…&model=…: one gateway key and/or one model, ids as the rows have them.
 export function parseFilter(q: URLSearchParams): Filter | undefined {
@@ -82,13 +101,15 @@ export function cleanPrefs(raw: unknown): Prefs {
   if (!raw || typeof raw !== "object") return out;
   const r = raw as Record<string, unknown>;
   for (const [k, test] of Object.entries(ok)) if (k in r && test(r[k])) out[k] = r[k];
-  if (r.budget && typeof r.budget === "object" && !Array.isArray(r.budget)) {
-    const b: Record<string, number> = {};
-    for (const m of ["tokens", "cost"]) {
-      const n = Number((r.budget as Record<string, unknown>)[m]);
-      if (Number.isFinite(n) && n > 0) b[m] = n;
+  const b = cleanBudget(r.budget);
+  if (b) out.budget = b;
+  if (r.keyBudgets && typeof r.keyBudgets === "object" && !Array.isArray(r.keyBudgets)) {
+    const kb: Record<string, { tokens?: number; cost?: number }> = {};
+    for (const [id, v] of Object.entries(r.keyBudgets as Record<string, unknown>).slice(0, 500)) {
+      const one = cleanBudget(v);
+      if (id && id.length <= 400 && one && Object.keys(one).length) kb[id] = one;
     }
-    out.budget = b;
+    out.keyBudgets = kb;
   }
   return out as Prefs;
 }
@@ -393,6 +414,66 @@ export async function startServer(options: ServerOptions = {}): Promise<Started>
     return livePending;
   }
 
+  // ---- the daily digest: yesterday, once a day after digestTime ----
+  const hook = validWebhook(options.digestWebhook) ? (options.digestWebhook as string) : "";
+  const postAt = digestTime(options.digestTime);
+  const digestFile = join(dirname(prefsPath), "digest.json");
+  let digest = { lastSent: "", lastError: "", retryAt: 0 };
+  try {
+    digest = { ...digest, ...JSON.parse(readFileSync(digestFile, "utf8")) };
+  } catch {
+    // never sent
+  }
+
+  async function digestNow(): Promise<{ title: string; text: string }> {
+    const st = await settings();
+    const display = resolveDisplay(st.raw as never, options, st.from);
+    const now = clock();
+    const spec: RangeSpec = { preset: "yesterday" };
+    const got = await load(earliestStart(now, display.timeZone, spec));
+    const u = { ...aggregate(got.calls, { now, timeZone: display.timeZone, range: spec }), source: got.source, display, version: VERSION } as Usage;
+    return digestText(u, display, await readPrefs());
+  }
+
+  async function postDigest(): Promise<void> {
+    const { title, text } = await digestNow();
+    await sendDigest(hook, title, text);
+  }
+
+  async function saveDigest() {
+    await mkdir(dirname(digestFile), { recursive: true }).catch(() => {});
+    await writeFile(digestFile, JSON.stringify({ lastSent: digest.lastSent, lastError: digest.lastError }), { mode: 0o600 }).catch(() => {});
+  }
+
+  let digestBusy = false;
+  async function digestTick() {
+    if (!hook || digestBusy) return;
+    const st = await settings();
+    const zone = resolveDisplay(st.raw as never, options, st.from).timeZone;
+    const now = clock();
+    const w = wall(now, zone);
+    const hm = `${String(w.h).padStart(2, "0")}:${String(w.min).padStart(2, "0")}`;
+    const today = dayKey(now, zone);
+    if (hm < postAt || digest.lastSent === today || now < digest.retryAt) return;
+    digestBusy = true;
+    try {
+      await postDigest();
+      digest = { lastSent: today, lastError: "", retryAt: 0 };
+    } catch (e) {
+      // try again in 15 minutes; the reason shows on the page
+      digest = { ...digest, lastError: (e as Error)?.message || String(e), retryAt: now + 15 * 60_000 };
+      console.error(`[key-usage] daily digest failed: ${digest.lastError}`);
+    } finally {
+      digestBusy = false;
+      await saveDigest();
+    }
+  }
+  const digestTimer = hook ? setInterval(() => void digestTick().catch(() => {}), 60_000) : null;
+  digestTimer?.unref?.();
+  if (hook) setTimeout(() => void digestTick().catch(() => {}), 5_000).unref?.();
+
+  const digestStatus = (): DigestStatus => ({ configured: Boolean(hook), platform: hook ? platformOf(hook) : "", time: postAt, lastSent: digest.lastSent, lastError: digest.lastError });
+
   async function readPrefs(): Promise<Prefs> {
     try {
       return cleanPrefs(JSON.parse(await readFile(prefsPath, "utf8")));
@@ -418,6 +499,7 @@ export async function startServer(options: ServerOptions = {}): Promise<Started>
       .join(";");
     let html = await readFile(join(dir, "index.html"), "utf8");
     html = html
+      .replace(/<html lang="[^"]*"/, `<html lang="${esc(lang.toLowerCase().startsWith("zh") ? "zh-CN" : "en")}"`)
       .replace("<html", `<html data-theme="${theme}" class="${theme === "dark" ? "dark" : ""}" style="${esc(vars)}"`)
       .replace("<head>", `<head>\n<meta name="key-usage-token" content="${esc(token)}">\n<meta name="key-usage-lang" content="${esc(lang)}">\n<script src="./bridge.js"></script>`);
     const pub = publicOrigin(req);
@@ -445,7 +527,7 @@ export async function startServer(options: ServerOptions = {}): Promise<Started>
         res.writeHead(204, { "Cache-Control": "no-store" });
         return res.end();
       }
-      const writable = req.method === "PUT" && url.pathname === "/api/prefs";
+      const writable = (req.method === "PUT" && url.pathname === "/api/prefs") || (req.method === "POST" && url.pathname === "/api/digest/test");
       if (req.method !== "GET" && req.method !== "HEAD" && !writable) return json(res, 405, { error: "method not allowed" });
 
       if (url.pathname === "/healthz") return json(res, 200, { ok: true, name: PLUGIN_NAME, version: VERSION, build: buildId(dir) });
@@ -466,6 +548,21 @@ export async function startServer(options: ServerOptions = {}): Promise<Started>
         const fresh = url.searchParams.get("fresh") === "1";
         if (url.pathname === "/api/usage") return json(res, 200, await data(spec, fresh, parseFilter(url.searchParams)));
         if (url.pathname === "/api/year") return json(res, 200, await yearData(fresh));
+        if (url.pathname === "/api/digest") return json(res, 200, digestStatus());
+        if (url.pathname === "/api/digest/preview") return json(res, 200, await digestNow());
+        if (url.pathname === "/api/digest/test") {
+          if (!hook) return json(res, 400, { ok: false, error: "no digestWebhook option" });
+          try {
+            await postDigest();
+            digest = { ...digest, lastError: "" };
+            return json(res, 200, { ok: true });
+          } catch (e) {
+            digest = { ...digest, lastError: (e as Error)?.message || String(e) };
+            return json(res, 200, { ok: false, error: digest.lastError });
+          } finally {
+            await saveDigest();
+          }
+        }
         if (url.pathname === "/api/live") return json(res, 200, await liveData());
         if (url.pathname === "/api/prefs") {
           if (req.method === "PUT") {
@@ -482,7 +579,7 @@ export async function startServer(options: ServerOptions = {}): Promise<Started>
         if (url.pathname === "/api/export.csv") {
           const q = url.searchParams.get("dim") as Dim;
           const dim: Dim = (DIMS as readonly string[]).includes(q) ? q : "key";
-          const body = tableCSV(await data(spec, false), dim);
+          const body = tableCSV(await data(spec, false, parseFilter(url.searchParams)), dim);
           res.writeHead(200, {
             "Content-Type": "text/csv; charset=utf-8",
             "Content-Disposition": `attachment; filename="magpie-key-usage-${dim}-${new Date().toISOString().slice(0, 10)}.csv"`,
@@ -568,5 +665,12 @@ export async function startServer(options: ServerOptions = {}): Promise<Started>
   boundPort = typeof addr === "object" && addr ? addr.port : requestedPort;
   if (!options.load) void refresh({ preset: "today" }).catch(() => {});
   const s = server;
-  return { port: boundPort, token, close: () => stop(s) };
+  return {
+    port: boundPort,
+    token,
+    close: () => {
+      if (digestTimer) clearInterval(digestTimer);
+      return stop(s);
+    },
+  };
 }

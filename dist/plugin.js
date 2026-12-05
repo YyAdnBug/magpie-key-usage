@@ -420,6 +420,7 @@ function aggregate(all, options) {
   let earliest = null;
   let night = 0;
   let weekend = 0;
+  const failed = [];
   const sinceMidnight = now - p.today;
   const usualStarts = /* @__PURE__ */ new Map();
   for (let k = 1; k <= 7; k += 1) {
@@ -508,6 +509,7 @@ function aggregate(all, options) {
         if (!earliest || turned < earliest.v) earliest = { c, v: turned };
         if (w.h < 5) night += 1;
         if (w.wd === 0 || w.wd === 6) weekend += 1;
+        if (c.failed) failed.push(c);
       }
     } else if (inPrev && prevTotal) {
       const i = prevIndex(t);
@@ -530,6 +532,7 @@ function aggregate(all, options) {
     earliest: earliest ? recentOf(earliest.c) : null,
     night,
     weekend,
+    failed: failed.sort((a, b) => b.t.getTime() - a.t.getTime()).slice(0, 30).map(recentOf),
     activeDays: days.filter((d) => d.calls > 0).length,
     streak: longestRun(days.map((d) => d.calls > 0))
   };
@@ -600,6 +603,180 @@ function findAnomalies(today, usual, dims) {
     }
   }
   return out.sort((a, b) => b.score - a.score || b.today - a.today).slice(0, 4).map(({ score: _s, ...a }) => a);
+}
+
+// src/shared/metrics.ts
+function totalTokens(t) {
+  return (t.input || 0) + (t.output || 0) + (t.cacheRead || 0) + (t.cacheWrite || 0);
+}
+
+// src/shared/format.ts
+function fmtOf(d) {
+  return { chineseUnits: Boolean(d.chineseUnits), currency: d.currency === "cny" ? "cny" : "usd", rate: d.currency === "cny" && d.rate > 0 ? d.rate : 1 };
+}
+function trim(x) {
+  const a = Math.abs(x);
+  const s = a >= 100 ? x.toFixed(0) : a >= 10 ? x.toFixed(1) : x.toFixed(2);
+  return s.includes(".") ? s.replace(/0+$/, "").replace(/\.$/, "") : s;
+}
+function compact(n, f) {
+  n = Number(n) || 0;
+  const a = Math.abs(n);
+  if (f.chineseUnits) {
+    if (a >= 1e8) return `${trim(n / 1e8)}\u4EBF`;
+    if (a >= 1e4) return `${trim(n / 1e4)}\u4E07`;
+    return String(Math.round(n));
+  }
+  if (a >= 1e12) return `${trim(n / 1e12)}T`;
+  if (a >= 1e9) return `${trim(n / 1e9)}B`;
+  if (a >= 1e6) return `${trim(n / 1e6)}M`;
+  if (a >= 1e3) return `${trim(n / 1e3)}K`;
+  return String(Math.round(n));
+}
+function money(usd, f, opts = {}) {
+  const v = (Number(usd) || 0) * f.rate;
+  const sign = f.currency === "cny" ? "\xA5" : "$";
+  if (v === 0) return `${sign}0`;
+  if (!opts.axis && Math.abs(v) < 0.01) return `<${sign}0.01`;
+  if (Math.abs(v) >= 1e4) return `${sign}${compact(v, f)}`;
+  if (Math.abs(v) >= 1e3) return `${sign}${Math.round(v).toLocaleString("en-US")}`;
+  if (opts.axis && Math.abs(v) >= 10) return `${sign}${trim(v)}`;
+  return `${sign}${v.toFixed(2)}`;
+}
+function pct(x, digits = 1) {
+  if (x == null || !Number.isFinite(x)) return "\u2014";
+  return `${(x * 100).toFixed(digits).replace(/\.0+$/, "")}%`;
+}
+
+// src/digest.ts
+function platformOf(url) {
+  let host = "";
+  try {
+    host = new URL(url).host;
+  } catch {
+    return "generic";
+  }
+  if (/(^|\.)(feishu\.cn|larksuite\.com|larkoffice\.com)$/.test(host)) return "feishu";
+  if (/(^|\.)slack\.com$/.test(host)) return "slack";
+  if (host === "qyapi.weixin.qq.com") return "wecom";
+  if (/(^|\.)dingtalk\.com$/.test(host)) return "dingtalk";
+  if (/(^|\.)(discord\.com|discordapp\.com)$/.test(host)) return "discord";
+  return "generic";
+}
+function validWebhook(url) {
+  if (!url) return false;
+  try {
+    const u = new URL(url);
+    return u.protocol === "https:" || u.protocol === "http:" && ["127.0.0.1", "localhost", "[::1]"].includes(u.hostname);
+  } catch {
+    return false;
+  }
+}
+function digestTime(raw) {
+  const m = /^(\d{1,2}):(\d{2})$/.exec(String(raw || "").trim());
+  if (!m || Number(m[1]) > 23 || Number(m[2]) > 59) return "09:00";
+  return `${m[1].padStart(2, "0")}:${m[2]}`;
+}
+var T = {
+  en: {
+    title: (day) => `Key usage \xB7 ${day}`,
+    total: "Tokens",
+    calls: "calls",
+    cost: "cost",
+    hit: "cache hit",
+    vs: "vs the day before",
+    newly: "new",
+    keys: "Top keys",
+    model: "Top model",
+    errors: (n, rate) => `Errors: ${n} (${rate})`,
+    worst: (name, rate) => `most from ${name} (${rate})`,
+    budget: (name, p) => `${name} has used ${p} of its monthly budget`,
+    none: "No calls yesterday.",
+    noKey: "No gateway key"
+  },
+  zh: {
+    title: (day) => `Key \u7528\u91CF \xB7 \u6628\u65E5\u6458\u8981\uFF08${day}\uFF09`,
+    total: "\u603B Token",
+    calls: "\u6B21\u8C03\u7528",
+    cost: "\u8D39\u7528",
+    hit: "\u7F13\u5B58\u547D\u4E2D",
+    vs: "\u8F83\u524D\u4E00\u5929",
+    newly: "\u65B0\u589E",
+    keys: "\u7528\u5F97\u6700\u591A\u7684 Key",
+    model: "\u6700\u5E38\u7528\u6A21\u578B",
+    errors: (n, rate) => `\u9519\u8BEF ${n} \u6B21\uFF08${rate}\uFF09`,
+    worst: (name, rate) => `\u9519\u8BEF\u7387\u6700\u9AD8\u7684\u4E0A\u6E38\uFF1A${name}\uFF08${rate}\uFF09`,
+    budget: (name, p) => `${name} \u672C\u6708\u9884\u7B97\u5DF2\u7528 ${p}`,
+    none: "\u6628\u5929\u6CA1\u6709\u8C03\u7528\u3002",
+    noKey: "\u65E0\u7F51\u5173 Key"
+  }
+};
+var rangeTotal = (r) => totalTokens(r.windows.range);
+function digestText(u, display, prefs = {}) {
+  const w = String(display.lang || "").toLowerCase().startsWith("zh") ? T.zh : T.en;
+  const f = fmtOf(display);
+  const t = u.totals.range;
+  const p = u.prev.range;
+  const title = w.title(u.range.fromDay);
+  if (!t.calls && !totalTokens(t)) return { title, text: `${title}
+${w.none}` };
+  const tok = totalTokens(t);
+  const before = totalTokens(p);
+  const change = before ? `${tok >= before ? "\u2191" : "\u2193"}${pct(Math.abs(tok - before) / before, 0)}` : w.newly;
+  const name = (r) => r.kind === "none" ? w.noKey : r.label;
+  const lines = [
+    `${w.total} ${compact(tok, f)}\uFF08${w.vs} ${change}\uFF09\xB7 ${t.calls.toLocaleString("en-US")} ${w.calls} \xB7 ${w.cost} ${money(t.cost, f)} \xB7 ${w.hit} ${pct(t.input + t.cacheRead + t.cacheWrite ? t.cacheRead / (t.input + t.cacheRead + t.cacheWrite) : null, 0)}`
+  ];
+  const keys = u.dimensions.key.filter((r) => rangeTotal(r) > 0).slice(0, 3);
+  if (keys.length) lines.push(`${w.keys}\uFF1A${keys.map((r, i) => `${i + 1}. ${name(r)} ${compact(rangeTotal(r), f)}\uFF08${pct(rangeTotal(r) / tok, 0)}\uFF09`).join("  ")}`);
+  const model = u.dimensions.model.find((r) => rangeTotal(r) > 0);
+  if (model) lines.push(`${w.model}\uFF1A${model.label}\uFF08${pct(rangeTotal(model) / tok, 0)}\uFF09`);
+  if (t.errors) {
+    const worst = u.dimensions.upstream.filter((r) => r.windows.range.calls >= 5).map((r) => ({ r, rate: r.windows.range.errors / r.windows.range.calls })).sort((a, b) => b.rate - a.rate)[0];
+    lines.push([w.errors(t.errors, pct(t.errors / Math.max(1, t.calls), 1)), worst && worst.rate > 0 ? w.worst(worst.r.label, pct(worst.rate, 0)) : ""].filter(Boolean).join("\uFF1B"));
+  }
+  for (const r of u.dimensions.key) {
+    const b = prefs.keyBudgets?.[r.id];
+    if (!b) continue;
+    const used = Math.max(b.tokens ? totalTokens(r.windows.month) / b.tokens : 0, b.cost ? r.windows.month.cost / b.cost : 0);
+    if (used >= 0.8) lines.push(w.budget(name(r), pct(used, 0)));
+  }
+  if (w === T.en) for (let i = 0; i < lines.length; i += 1) lines[i] = lines[i].replace(/（/g, " (").replace(/）/g, ")").replace(/：/g, ": ").replace(/；/g, "; ");
+  return { title, text: [title, ...lines].join("\n") };
+}
+function payloadFor(platform, title, text2) {
+  switch (platform) {
+    case "feishu":
+      return { msg_type: "text", content: { text: text2 } };
+    case "slack":
+      return { text: text2 };
+    case "wecom":
+    case "dingtalk":
+      return { msgtype: "text", text: { content: text2 } };
+    case "discord":
+      return { content: text2.slice(0, 1900) };
+    default:
+      return { title, text: text2 };
+  }
+}
+async function sendDigest(url, title, text2) {
+  const platform = platformOf(url);
+  const res = await fetch(url, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(payloadFor(platform, title, text2)),
+    signal: AbortSignal.timeout(1e4)
+  });
+  const body = await res.text().catch(() => "");
+  if (!res.ok) throw new Error(`HTTP ${res.status}${body ? `: ${body.slice(0, 200)}` : ""}`);
+  try {
+    const j = JSON.parse(body);
+    const code = j.code ?? j.errcode;
+    if (code != null && code !== 0) throw new Error(`${platform} ${code}: ${j.msg ?? j.errmsg ?? ""}`.trim());
+  } catch (e) {
+    if (e instanceof SyntaxError) return;
+    throw e;
+  }
 }
 
 // src/fun.ts
@@ -1126,13 +1303,8 @@ function resolveDisplay(raw, options, from) {
   };
 }
 
-// src/shared/metrics.ts
-function totalTokens(t) {
-  return (t.input || 0) + (t.output || 0) + (t.cacheRead || 0) + (t.cacheWrite || 0);
-}
-
 // src/version.ts
-var VERSION = "0.5.0";
+var VERSION = "0.6.0";
 
 // src/server.ts
 var PLUGIN_NAME = "magpie-key-usage";
@@ -1155,8 +1327,20 @@ var ok = {
   rangeTo: (v) => typeof v === "string" && /^\d{4}-\d{2}-\d{2}$/.test(v),
   trendBy: (v) => ["total", "parts", ...DIMS].includes(v),
   trendCum: (v) => typeof v === "boolean",
-  units: (v) => ["auto", "zh", "en"].includes(v)
+  units: (v) => ["auto", "zh", "en"].includes(v),
+  live: (v) => typeof v === "boolean",
+  boardBy: (v) => ["total", "calls", "cost", "errors"].includes(v),
+  healthBy: (v) => ["upstream", "model"].includes(v)
 };
+function cleanBudget(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const b = {};
+  for (const m of ["tokens", "cost"]) {
+    const n = Number(raw[m]);
+    if (Number.isFinite(n) && n > 0) b[m] = n;
+  }
+  return b;
+}
 function parseFilter(q) {
   const pick = (n) => {
     const v = q.get(n);
@@ -1171,13 +1355,15 @@ function cleanPrefs(raw) {
   if (!raw || typeof raw !== "object") return out;
   const r = raw;
   for (const [k, test] of Object.entries(ok)) if (k in r && test(r[k])) out[k] = r[k];
-  if (r.budget && typeof r.budget === "object" && !Array.isArray(r.budget)) {
-    const b = {};
-    for (const m of ["tokens", "cost"]) {
-      const n = Number(r.budget[m]);
-      if (Number.isFinite(n) && n > 0) b[m] = n;
+  const b = cleanBudget(r.budget);
+  if (b) out.budget = b;
+  if (r.keyBudgets && typeof r.keyBudgets === "object" && !Array.isArray(r.keyBudgets)) {
+    const kb = {};
+    for (const [id, v] of Object.entries(r.keyBudgets).slice(0, 500)) {
+      const one = cleanBudget(v);
+      if (id && id.length <= 400 && one && Object.keys(one).length) kb[id] = one;
     }
-    out.budget = b;
+    out.keyBudgets = kb;
   }
   return out;
 }
@@ -1431,6 +1617,61 @@ async function startServer(options = {}) {
     });
     return livePending;
   }
+  const hook = validWebhook(options.digestWebhook) ? options.digestWebhook : "";
+  const postAt = digestTime(options.digestTime);
+  const digestFile = join3(dirname(prefsPath), "digest.json");
+  let digest = { lastSent: "", lastError: "", retryAt: 0 };
+  try {
+    digest = { ...digest, ...JSON.parse(readFileSync2(digestFile, "utf8")) };
+  } catch {
+  }
+  async function digestNow() {
+    const st = await settings();
+    const display = resolveDisplay(st.raw, options, st.from);
+    const now = clock();
+    const spec = { preset: "yesterday" };
+    const got = await load(earliestStart(now, display.timeZone, spec));
+    const u = { ...aggregate(got.calls, { now, timeZone: display.timeZone, range: spec }), source: got.source, display, version: VERSION };
+    return digestText(u, display, await readPrefs());
+  }
+  async function postDigest() {
+    const { title, text: text2 } = await digestNow();
+    await sendDigest(hook, title, text2);
+  }
+  async function saveDigest() {
+    await mkdir(dirname(digestFile), { recursive: true }).catch(() => {
+    });
+    await writeFile(digestFile, JSON.stringify({ lastSent: digest.lastSent, lastError: digest.lastError }), { mode: 384 }).catch(() => {
+    });
+  }
+  let digestBusy = false;
+  async function digestTick() {
+    if (!hook || digestBusy) return;
+    const st = await settings();
+    const zone = resolveDisplay(st.raw, options, st.from).timeZone;
+    const now = clock();
+    const w = wall(now, zone);
+    const hm = `${String(w.h).padStart(2, "0")}:${String(w.min).padStart(2, "0")}`;
+    const today = dayKey(now, zone);
+    if (hm < postAt || digest.lastSent === today || now < digest.retryAt) return;
+    digestBusy = true;
+    try {
+      await postDigest();
+      digest = { lastSent: today, lastError: "", retryAt: 0 };
+    } catch (e) {
+      digest = { ...digest, lastError: e?.message || String(e), retryAt: now + 15 * 6e4 };
+      console.error(`[key-usage] daily digest failed: ${digest.lastError}`);
+    } finally {
+      digestBusy = false;
+      await saveDigest();
+    }
+  }
+  const digestTimer = hook ? setInterval(() => void digestTick().catch(() => {
+  }), 6e4) : null;
+  digestTimer?.unref?.();
+  if (hook) setTimeout(() => void digestTick().catch(() => {
+  }), 5e3).unref?.();
+  const digestStatus = () => ({ configured: Boolean(hook), platform: hook ? platformOf(hook) : "", time: postAt, lastSent: digest.lastSent, lastError: digest.lastError });
   async function readPrefs() {
     try {
       return cleanPrefs(JSON.parse(await readFile(prefsPath, "utf8")));
@@ -1451,7 +1692,7 @@ async function startServer(options = {}) {
     const theme = url.searchParams.get("theme") === "dark" ? "dark" : "light";
     const vars = Object.entries(parseTokens(url.searchParams.get("tokens"))).map(([k, v]) => `--magpie-${k}:${v}`).join(";");
     let html = await readFile(join3(dir, "index.html"), "utf8");
-    html = html.replace("<html", `<html data-theme="${theme}" class="${theme === "dark" ? "dark" : ""}" style="${esc(vars)}"`).replace("<head>", `<head>
+    html = html.replace(/<html lang="[^"]*"/, `<html lang="${esc(lang.toLowerCase().startsWith("zh") ? "zh-CN" : "en")}"`).replace("<html", `<html data-theme="${theme}" class="${theme === "dark" ? "dark" : ""}" style="${esc(vars)}"`).replace("<head>", `<head>
 <meta name="key-usage-token" content="${esc(token)}">
 <meta name="key-usage-lang" content="${esc(lang)}">
 <script src="./bridge.js"></script>`);
@@ -1479,7 +1720,7 @@ async function startServer(options = {}) {
         res.writeHead(204, { "Cache-Control": "no-store" });
         return res.end();
       }
-      const writable = req.method === "PUT" && url.pathname === "/api/prefs";
+      const writable = req.method === "PUT" && url.pathname === "/api/prefs" || req.method === "POST" && url.pathname === "/api/digest/test";
       if (req.method !== "GET" && req.method !== "HEAD" && !writable) return json(res, 405, { error: "method not allowed" });
       if (url.pathname === "/healthz") return json(res, 200, { ok: true, name: PLUGIN_NAME, version: VERSION, build: buildId(dir) });
       if (url.pathname === "/" || url.pathname === "/index.html") {
@@ -1498,6 +1739,21 @@ async function startServer(options = {}) {
         const fresh = url.searchParams.get("fresh") === "1";
         if (url.pathname === "/api/usage") return json(res, 200, await data(spec, fresh, parseFilter(url.searchParams)));
         if (url.pathname === "/api/year") return json(res, 200, await yearData(fresh));
+        if (url.pathname === "/api/digest") return json(res, 200, digestStatus());
+        if (url.pathname === "/api/digest/preview") return json(res, 200, await digestNow());
+        if (url.pathname === "/api/digest/test") {
+          if (!hook) return json(res, 400, { ok: false, error: "no digestWebhook option" });
+          try {
+            await postDigest();
+            digest = { ...digest, lastError: "" };
+            return json(res, 200, { ok: true });
+          } catch (e) {
+            digest = { ...digest, lastError: e?.message || String(e) };
+            return json(res, 200, { ok: false, error: digest.lastError });
+          } finally {
+            await saveDigest();
+          }
+        }
         if (url.pathname === "/api/live") return json(res, 200, await liveData());
         if (url.pathname === "/api/prefs") {
           if (req.method === "PUT") {
@@ -1514,7 +1770,7 @@ async function startServer(options = {}) {
         if (url.pathname === "/api/export.csv") {
           const q = url.searchParams.get("dim");
           const dim = DIMS.includes(q) ? q : "key";
-          const body2 = tableCSV(await data(spec, false), dim);
+          const body2 = tableCSV(await data(spec, false, parseFilter(url.searchParams)), dim);
           res.writeHead(200, {
             "Content-Type": "text/csv; charset=utf-8",
             "Content-Disposition": `attachment; filename="magpie-key-usage-${dim}-${(/* @__PURE__ */ new Date()).toISOString().slice(0, 10)}.csv"`,
@@ -1591,7 +1847,14 @@ async function startServer(options = {}) {
   if (!options.load) void refresh({ preset: "today" }).catch(() => {
   });
   const s = server;
-  return { port: boundPort, token, close: () => stop(s) };
+  return {
+    port: boundPort,
+    token,
+    close: () => {
+      if (digestTimer) clearInterval(digestTimer);
+      return stop(s);
+    }
+  };
 }
 
 // src/plugin.ts
@@ -1609,7 +1872,9 @@ var plugin_default = {
       units: str(options?.units, "auto"),
       timeZone: str(options?.timeZone, "auto"),
       allowHosts: str(options?.allowHosts),
-      trustProxy: options?.trustProxy !== false
+      trustProxy: options?.trustProxy !== false,
+      digestWebhook: str(options?.digestWebhook),
+      digestTime: str(options?.digestTime, "09:00")
     };
     const key = JSON.stringify(opts);
     if (!started || startedKey !== key) {

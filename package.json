@@ -1,7 +1,7 @@
 {
   "name": "magpie-key-usage",
-  "version": "0.5.0",
-  "description": "A Magpie page: token usage by gateway key, down to each key's models, with today, the last 7 days and this month side by side.",
+  "version": "0.6.0",
+  "description": "A Magpie page: token usage and cost by gateway key, down to each key's models, with a key leaderboard, budgets, savings, upstream health, a live view, printouts and a daily digest.",
   "type": "module",
   "license": "MIT",
   "author": "YyAdnBug",
@@ -18,6 +18,7 @@
     "dist",
     "page",
     "README.md",
+    "README.en.md",
     "LICENSE"
   ],
   "engines": {
@@ -44,8 +45,8 @@
   "magpie": {
     "name": "magpie-key-usage",
     "summary": {
-      "en": "Token usage by gateway key, down to each key's models: today, the last 7 days and this month at a glance, and any range you pick against the span before it; also by model, upstream account and agent, with trend charts, token mix, share, heatmap, a monthly budget; a live view, a year calendar with streaks and badges, a recap, and the range — or one key or model — printed as a receipt, bill, share card, boarding pass, health report, certificate or calendar.",
-      "zh": "按网关 Key 统计 Token 用量，可展开到每个 Key 用的模型；今天、近 7 天、本月一目了然，也可以任选时间范围并和上一个同等时段对比；可按模型、上游账号和 Agent 查看，附趋势图、Token 构成、占比、时段热力图和月度预算，还有实时模式、打卡日历与成就徽章、用量回顾，并能把所选范围（或指定 Key、模型）打印成小票、账单、分享卡、登机牌、体检报告、奖状或台历。"
+      "en": "Token usage and cost by gateway key, down to each key's models, for any range or one key or model: a key leaderboard by tokens, calls, cost or errors, per-key budgets and alerts, ways to save, upstream health, compare, a live view, a year calendar with badges, a recap, seven printouts, bills by key and a daily digest to Feishu, Slack, WeCom, DingTalk or Discord.",
+      "zh": "按网关 Key 统计 Token 用量和费用，可展开到每个 Key 用的模型，可任选时间范围、只看某个 Key 或模型：Key 排行榜（Token、调用、费用、错误）、每个 Key 的预算与提醒、省钱建议、错误与上游健康、对比、实时模式、打卡日历与成就徽章、用量回顾、七种打印件、按 Key 批量出账单，以及推送到飞书、Slack、企业微信、钉钉或 Discord 的每日摘要。"
     },
     "page": {
       "title": "Key usage",
@@ -71,7 +72,9 @@
       "units": "auto",
       "timeZone": "auto",
       "allowHosts": "",
-      "trustProxy": true
+      "trustProxy": true,
+      "digestWebhook": "",
+      "digestTime": "09:00"
     }
   },
   "devDependencies": {

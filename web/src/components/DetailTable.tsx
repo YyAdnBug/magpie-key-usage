@@ -64,7 +64,7 @@ export function DetailTable() {
             ))}
           </TabsList>
         </Tabs>
-        <Input value={q} onChange={(e) => setQ(e.target.value)} placeholder={w.search} className="w-40" />
+        <Input id="detail-filter" value={q} onChange={(e) => setQ(e.target.value)} placeholder={w.search} className="w-40" />
         <Button
           variant="ghost"
           size="sm"

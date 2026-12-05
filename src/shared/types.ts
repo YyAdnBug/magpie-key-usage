@@ -108,6 +108,7 @@ export interface Highlights {
   earliest: RecentCall | null; // the earliest in the morning, from 05:00
   night: number; // calls from 00:00 to 04:59
   weekend: number; // calls on Saturdays and Sundays
+  failed: RecentCall[]; // the newest 30 that failed
   activeDays: number;
   streak: number; // the longest run of days with calls
 }
@@ -246,5 +247,18 @@ export interface Prefs {
   trendBy?: "total" | "parts" | Dim;
   trendCum?: boolean;
   budget?: { tokens?: number; cost?: number };
+  keyBudgets?: Record<string, { tokens?: number; cost?: number }>; // a month's, by key id
   units?: "auto" | "zh" | "en";
+  live?: boolean;
+  boardBy?: "total" | "calls" | "cost" | "errors";
+  healthBy?: "upstream" | "model";
+}
+
+// The daily digest, as the page may see it: never the webhook itself.
+export interface DigestStatus {
+  configured: boolean;
+  platform: string;
+  time: string; // HH:MM in the reader's zone
+  lastSent: string; // YYYY-MM-DD, "" for never
+  lastError: string;
 }

@@ -306,6 +306,7 @@ export function aggregate(all: Call[], options: AggregateOptions): Omit<Usage, "
   let earliest: { c: Call; v: number } | null = null;
   let night = 0;
   let weekend = 0;
+  const failed: Call[] = [];
 
   // today against the 7 days before, each up to this time of day
   const sinceMidnight = now - p.today;
@@ -407,6 +408,7 @@ export function aggregate(all: Call[], options: AggregateOptions): Omit<Usage, "
         if (!earliest || turned < earliest.v) earliest = { c, v: turned };
         if (w.h < 5) night += 1;
         if (w.wd === 0 || w.wd === 6) weekend += 1;
+        if (c.failed) failed.push(c);
       }
     } else if (inPrev && prevTotal) {
       const i = prevIndex(t);
@@ -431,6 +433,10 @@ export function aggregate(all: Call[], options: AggregateOptions): Omit<Usage, "
     earliest: earliest ? recentOf((earliest as { c: Call }).c) : null,
     night,
     weekend,
+    failed: failed
+      .sort((a, b) => b.t.getTime() - a.t.getTime())
+      .slice(0, 30)
+      .map(recentOf),
     activeDays: days.filter((d) => d.calls > 0).length,
     streak: longestRun(days.map((d) => d.calls > 0)),
   };

@@ -1,16 +1,18 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { AlertCircle } from "lucide-react";
-import { Skeleton } from "@/components/ui/skeleton";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { AnomalyBanner } from "@/components/AnomalyBanner";
+import { HealthPanel, SavingsPanel } from "@/components/CarePanels";
+import { Loading } from "@/components/Loading";
 import { DetailTable } from "@/components/DetailTable";
-import { FunFacts, HallOfFame } from "@/components/FunPanels";
+import { FunFacts, KeyBoard } from "@/components/FunPanels";
 import { LivePanel } from "@/components/LivePanel";
 import { HeatPanel, InsightsPanel, MixPanel, SharePanel } from "@/components/Panels";
 import { RangeBar } from "@/components/RangeBar";
 import { RecentCalls } from "@/components/RecentCalls";
 import { SummaryCards } from "@/components/SummaryCards";
 import { Toolbar } from "@/components/Toolbar";
+import { Tools } from "@/components/Tools";
 import { TrendPanel } from "@/components/TrendPanel";
 import { Wrapped } from "@/components/Wrapped";
 import { BadgesPanel, CalendarPanel } from "@/components/YearPanels";
@@ -19,13 +21,18 @@ import { fmtFor, rangeOf, useCtx, UsageCtx } from "@/lib/context";
 import { words } from "@/lib/i18n";
 import type { Kind } from "@/print/draw";
 import { PrintDialog } from "@/print/PrintDialog";
-import type { Prefs } from "@shared/types";
+import type { Filter, Prefs, RangePreset, Row } from "@shared/types";
+import type { Tool } from "@/lib/context";
 
 export function App() {
   const [prefs, setPrefsState] = useState<Prefs | null>(null);
   const range = useMemo(() => (prefs ? rangeOf(prefs) : null), [prefs]);
-  const [live, setLive] = useState(false);
-  const { data, error, loading, reload } = useUsage(range, live ? 15_000 : 60_000);
+  const live = prefs?.live ?? false;
+  const [filter, setFilter] = useState<Filter>({});
+  const { data, error, loading, reload } = useUsage(range, live ? 15_000 : 60_000, filter);
+  const options = useRef<{ key: Row[]; model: Row[] }>({ key: [], model: [] });
+  if (data && !data.filter) options.current = { key: data.dimensions.key, model: data.dimensions.model };
+  const [tool, setTool] = useState<Tool | null>(null);
   const year = useYear();
   const [lang, setLang] = useState(BOOT_LANG);
   const [print, setPrint] = useState<Kind | null>(null);
@@ -62,28 +69,34 @@ export function App() {
   const ctx = useMemo(
     () =>
       data && prefs && range
-        ? { u: data, w, f: fmtFor(data, prefs.units), metric: prefs.metric ?? "total", prefs, setPrefs, range, loading, year, live, setLive, openPrint: setPrint, openRecap: () => setRecap(true) }
+        ? {
+            u: data,
+            w,
+            f: fmtFor(data, prefs.units),
+            metric: prefs.metric ?? "total",
+            prefs,
+            setPrefs,
+            range,
+            loading,
+            year,
+            live,
+            setLive: (on: boolean) => setPrefs({ live: on }),
+            openPrint: setPrint,
+            openRecap: () => setRecap(true),
+            openTool: setTool,
+            filter,
+            setFilter,
+            options: options.current,
+          }
         : null,
-    [data, w, prefs, range, loading, year, live],
+    [data, w, prefs, range, loading, year, live, filter],
   );
 
   return (
     <TooltipProvider delayDuration={150}>
       <main className="mx-auto flex max-w-[1320px] flex-col gap-3 p-4">
         {!ctx ? (
-          <>
-            <header>
-              <h1 className="text-lg font-semibold">{w.title}</h1>
-              <p className="text-xs text-muted-foreground">{error ? `${w.failed}: ${error}` : w.loading}</p>
-            </header>
-            {!error && (
-              <div className="grid gap-3 md:grid-cols-3">
-                {[0, 1, 2].map((i) => (
-                  <Skeleton key={i} className="h-56 rounded-xl" />
-                ))}
-              </div>
-            )}
-          </>
+          <Loading w={w} error={error} onRetry={reload} />
         ) : (
           <UsageCtx.Provider value={ctx}>
             <header className="flex flex-wrap items-start justify-between gap-2">
@@ -111,7 +124,11 @@ export function App() {
             <InsightsPanel />
             <div className="grid gap-3 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.6fr)]">
               <FunFacts />
-              <HallOfFame />
+              <KeyBoard />
+            </div>
+            <div className="grid gap-3 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.6fr)]">
+              <SavingsPanel />
+              <HealthPanel />
             </div>
             <DetailTable />
             <div className="grid gap-3 xl:grid-cols-[minmax(0,2fr)_minmax(0,1fr)]">
@@ -125,6 +142,8 @@ export function App() {
             <Footer />
             <PrintDialog open={print != null} onOpenChange={(o) => !o && setPrint(null)} initial={print ?? "receipt"} />
             <Wrapped open={recap} onOpenChange={setRecap} />
+            <Tools tool={tool} onClose={() => setTool(null)} />
+            <Shortcuts />
           </UsageCtx.Provider>
         )}
       </main>
@@ -146,4 +165,35 @@ function Footer() {
       </span>
     </footer>
   );
+}
+
+// 1–7 pick a range, P prints, L turns live on or off, R recaps, C compares,
+// / filters the details table, ? lists them. Not while typing, nor with a
+// dialog open.
+const KEYS: RangePreset[] = ["today", "7d", "14d", "30d", "90d", "month", "all"];
+
+function Shortcuts() {
+  const { setPrefs, live, setLive, openPrint, openRecap, openTool } = useCtx();
+  useEffect(() => {
+    const on = (e: KeyboardEvent) => {
+      if (e.metaKey || e.ctrlKey || e.altKey || e.isComposing) return;
+      const t = e.target as HTMLElement | null;
+      if (t && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName))) return;
+      if (document.querySelector("[role=dialog], [role=menu], [role=listbox]")) return;
+      const k = e.key.toLowerCase();
+      const n = Number(e.key);
+      if (n >= 1 && n <= KEYS.length) setPrefs({ range: KEYS[n - 1] });
+      else if (k === "p") openPrint("receipt");
+      else if (k === "l") setLive(!live);
+      else if (k === "r") openRecap();
+      else if (k === "c") openTool("compare");
+      else if (e.key === "?") openTool("shortcuts");
+      else if (e.key === "/") document.getElementById("detail-filter")?.focus();
+      else return;
+      e.preventDefault();
+    };
+    addEventListener("keydown", on);
+    return () => removeEventListener("keydown", on);
+  }, [setPrefs, live, setLive, openPrint, openRecap, openTool]);
+  return null;
 }

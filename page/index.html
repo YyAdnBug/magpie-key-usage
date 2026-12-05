@@ -11,10 +11,20 @@
     .waiting { display: grid; gap: 6px; max-width: 460px; padding: 0 20px; color: var(--magpie-muted, GrayText); text-align: center; }
     .waiting b { color: var(--magpie-fg, CanvasText); font-size: 14px; font-weight: 600; }
     .waiting button { justify-self: center; margin-top: 8px; padding: 5px 14px; font: inherit; }
+    .bars { justify-self: center; display: flex; align-items: flex-end; gap: 5px; height: 34px; margin-bottom: 6px; }
+    .bars i { width: 7px; border-radius: 3px; background: var(--magpie-accent, #4f46e5); animation: bar 1.1s ease-in-out infinite; }
+    .bars i:nth-child(1) { animation-delay: -0.4s; }
+    .bars i:nth-child(2) { animation-delay: -0.3s; }
+    .bars i:nth-child(3) { animation-delay: -0.2s; }
+    .bars i:nth-child(4) { animation-delay: -0.1s; }
+    .bars.stopped i { animation: none; height: 8px; opacity: .35; }
+    @keyframes bar { 0%, 100% { height: 8px; opacity: .45; } 50% { height: 34px; opacity: 1; } }
+    @media (prefers-reduced-motion: reduce) { .bars i { animation: none; height: 20px; } }
   </style>
 </head>
 <body>
   <div class="waiting">
+    <div class="bars" id="bars"><i></i><i></i><i></i><i></i></div>
     <b id="title">Key usage</b>
     <div id="said">Connecting to the local usage service…</div>
     <button id="retry" type="button" hidden>Retry</button>

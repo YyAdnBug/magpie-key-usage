@@ -4,6 +4,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, test } from "vitest";
 import { cleanPrefs, startServer, type ServerOptions } from "../src/server";
+import { digestText, digestTime, payloadFor, platformOf, validWebhook } from "../src/digest";
+import { resolveDisplay } from "../src/settings";
+import { aggregate } from "../src/aggregate";
+import type { Usage } from "../src/shared/types";
 import { call } from "../src/source";
 import { VERSION } from "../src/version";
 import pkg from "../package.json";
@@ -182,11 +186,74 @@ describe("the service", () => {
     }
   });
 
+  test("the daily digest: status, a preview, and a test post to the webhook", async () => {
+    const got: { body: string; type: string }[] = [];
+    const hookServer = http.createServer((req, res) => {
+      let body = "";
+      req.on("data", (c) => (body += c));
+      req.on("end", () => {
+        got.push({ body, type: String(req.headers["content-type"]) });
+        res.end("ok");
+      });
+    });
+    await new Promise<void>((r) => hookServer.listen(0, "127.0.0.1", () => r()));
+    const hookPort = (hookServer.address() as { port: number }).port;
+    const plain = await serve();
+    const s = await serve({ digestWebhook: `http://127.0.0.1:${hookPort}/hook`, digestTime: "8:30" });
+    try {
+      const h = { "x-key-usage-token": (await tokenOf(plain.base)).token };
+      expect(await (await fetch(`${plain.base}/api/digest`, { headers: h })).json()).toMatchObject({ configured: false, platform: "" });
+      expect((await fetch(`${plain.base}/api/digest/test`, { method: "POST", headers: h })).status).toBe(400);
+      const h2 = { "x-key-usage-token": (await tokenOf(s.base)).token };
+      const st = await (await fetch(`${s.base}/api/digest`, { headers: h2 })).json();
+      expect(st).toEqual({ configured: true, platform: "generic", time: "08:30", lastSent: "", lastError: "" });
+      expect(JSON.stringify(st)).not.toContain(String(hookPort)); // the webhook stays on the server
+      const pre = await (await fetch(`${s.base}/api/digest/preview`, { headers: h2 })).json();
+      expect(pre.title).toMatch(/昨日摘要/);
+      expect(await (await fetch(`${s.base}/api/digest/test`, { method: "POST", headers: h2 })).json()).toEqual({ ok: true });
+      expect(got).toHaveLength(1);
+      expect(got[0].type).toContain("application/json");
+      expect(JSON.parse(got[0].body).title).toBe(pre.title);
+    } finally {
+      await plain.close();
+      await s.close();
+      hookServer.close();
+    }
+  });
+
+  test("the digest's words, platforms and times", () => {
+    expect(platformOf("https://open.feishu.cn/open-apis/bot/v2/hook/x")).toBe("feishu");
+    expect(platformOf("https://hooks.slack.com/services/x")).toBe("slack");
+    expect(platformOf("https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=x")).toBe("wecom");
+    expect(platformOf("https://oapi.dingtalk.com/robot/send?access_token=x")).toBe("dingtalk");
+    expect(platformOf("https://example.com/x")).toBe("generic");
+    expect(validWebhook("http://example.com/x")).toBe(false);
+    expect(validWebhook("https://example.com/x")).toBe(true);
+    expect(digestTime("7:05")).toBe("07:05");
+    expect(digestTime("25:00")).toBe("09:00");
+    expect(payloadFor("feishu", "t", "x")).toEqual({ msg_type: "text", content: { text: "x" } });
+    expect(payloadFor("wecom", "t", "x")).toEqual({ msgtype: "text", text: { content: "x" } });
+    const now = Date.parse("2026-12-05T03:00:00Z");
+    const mk = (h: number, key: string, input: number, failed = false) => call({ t: new Date(Date.parse("2026-12-04T00:00:00Z") + h * 3_600_000), agent: "a", provider: "p", model: "m", callerKeyId: key, callerKeyName: key, account: "acct", input, output: 0, cost: input / 1e6, failed });
+    const calls = [mk(1, "alpha", 900_000), mk(2, "beta", 100_000), ...Array.from({ length: 5 }, () => mk(3, "beta", 10, true))];
+    const display = resolveDisplay({ timeZone: "Asia/Tokyo", lang: "zh" }, {}, "cli");
+    const u = { ...aggregate(calls, { now, timeZone: "Asia/Tokyo", range: { preset: "yesterday" } }), display } as Usage;
+    const zh = digestText(u, display, { keyBudgets: { alpha: { tokens: 1_000_000 } } }).text;
+    expect(zh).toContain("Key 用量 · 昨日摘要（2026-12-04）");
+    expect(zh).toContain("1. alpha 900K（90%）");
+    expect(zh).toContain("错误 5 次");
+    expect(zh).toContain("alpha 本月预算已用 90%");
+    const en = digestText(u, { ...display, lang: "en" }).text;
+    expect(en).toContain("Top keys: 1. alpha 900K (90%)");
+    expect(en).not.toContain("（");
+  });
+
   test("cleanPrefs keeps only known, valid choices", () => {
     expect(cleanPrefs({ range: "90d", rangeFrom: "2026-01-01", rangeTo: "bad", trendBy: "parts", trendCum: true, sortWin: "range", units: "zh" })).toEqual({ range: "90d", rangeFrom: "2026-01-01", trendBy: "parts", trendCum: true, sortWin: "range", units: "zh" });
     expect(cleanPrefs({ range: "forever", sortWin: "x" })).toEqual({});
     expect(cleanPrefs(null)).toEqual({});
     expect(cleanPrefs({ budget: [] })).toEqual({});
+    expect(cleanPrefs({ keyBudgets: { k1: { cost: "50", tokens: -1 }, k2: { cost: 0 }, "": { cost: 1 } }, live: true, boardBy: "cost", healthBy: "nope" })).toEqual({ keyBudgets: { k1: { cost: 50 } }, live: true, boardBy: "cost" });
   });
 
   test("the version in the code is the package's", () => {
