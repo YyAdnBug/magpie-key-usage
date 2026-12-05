@@ -99,7 +99,9 @@ mkdir -p "$DEST" || die "无法创建 $DEST"
 # a clean folder: no file of an older version left behind
 find "$DEST" -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null
 if [ -n "$SRC_DIR" ]; then
-  for f in index.mjs serve.mjs package.json README.md LICENSE lib page ui; do
+  # the built plugin is committed (dist/): no Node build step on the server
+  [ -f "$SRC_DIR/dist/plugin.js" ] && [ -f "$SRC_DIR/dist/ui/index.html" ] || die "仓库里没有构建好的 dist/：请拉取最新代码，或在仓库里运行 npm install && npm run build"
+  for f in package.json README.md LICENSE dist page; do
     [ -e "$SRC_DIR/$f" ] && cp -R "$SRC_DIR/$f" "$DEST/"
   done
   say "已复制到 $DEST"

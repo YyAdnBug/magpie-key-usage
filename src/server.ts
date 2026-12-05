@@ -1,0 +1,464 @@
+// The page's local service. Magpie's plugin page is a sandboxed frame with
+// `connect-src 'none'`, so the launcher (page/boot.js) navigates the frame
+// here, and this service serves the React page (dist/ui) and its data.
+//
+// It listens on 127.0.0.1 only and hands data only to a page carrying the
+// token it rendered into that page. Through `magpie web` the page reaches it
+// by way of Magpie's own proxy, which may pass on the browser's Host: such a
+// request comes from 127.0.0.1 and says so with X-Forwarded-For.
+
+import { createHash, randomBytes } from "node:crypto";
+import { existsSync, readFileSync } from "node:fs";
+import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import { homedir } from "node:os";
+import { dirname, extname, join, normalize, sep } from "node:path";
+import { fileURLToPath } from "node:url";
+import { aggregate, earliestStart } from "./aggregate";
+import { csvCell } from "./csv";
+import { readMagpieSettings, resolveDisplay, type DisplayOptions } from "./settings";
+import type { Dim, Prefs, Usage } from "./shared/types";
+import { DIMS, WINDOWS } from "./shared/types";
+import { totalTokens } from "./shared/metrics";
+import { loadCalls, type Call, type SourceInfo } from "./source";
+import { VERSION } from "./version";
+
+export const PLUGIN_NAME = "magpie-key-usage";
+const CACHE_MS = 30_000;
+
+// dist/plugin.js sits beside dist/ui; while testing from src/, ../dist/ui.
+function uiDir(): string {
+  const here = dirname(fileURLToPath(import.meta.url));
+  for (const p of [join(here, "ui"), join(here, "..", "dist", "ui")]) if (existsSync(join(p, "index.html"))) return p;
+  return join(here, "ui");
+}
+
+export interface ServerOptions extends DisplayOptions {
+  port?: number;
+  allowHosts?: string;
+  trustProxy?: boolean;
+  prefsFile?: string;
+  uiDir?: string;
+  // tests: calls without running magpie, and settings
+  load?: (since: number) => Promise<{ calls: Call[]; source: SourceInfo }>;
+  settings?: () => Promise<{ raw: Record<string, unknown>; from: "cli" | "file" | "none" }>;
+  now?: () => number;
+}
+
+// ---- prefs ------------------------------------------------------------------
+
+export function prefsFile(options: ServerOptions = {}): string {
+  return options.prefsFile || join(homedir(), ".cache", "magpie", "key-usage", "prefs.json");
+}
+
+const ok = {
+  dim: (v: unknown) => (DIMS as readonly unknown[]).includes(v),
+  metric: (v: unknown) => ["total", "io", "calls", "cost"].includes(v as string),
+  sortWin: (v: unknown) => (WINDOWS as readonly unknown[]).includes(v),
+  trendRange: (v: unknown) => ["24h", "7d", "30d", "month"].includes(v as string),
+  trendBy: (v: unknown) => ["total", "parts", ...DIMS].includes(v as string),
+  units: (v: unknown) => ["auto", "zh", "en"].includes(v as string),
+};
+
+export function cleanPrefs(raw: unknown): Prefs {
+  const out: Record<string, unknown> = {};
+  if (!raw || typeof raw !== "object") return out;
+  const r = raw as Record<string, unknown>;
+  for (const [k, test] of Object.entries(ok)) if (k in r && test(r[k])) out[k] = r[k];
+  if (r.budget && typeof r.budget === "object" && !Array.isArray(r.budget)) {
+    const b: Record<string, number> = {};
+    for (const m of ["tokens", "cost"]) {
+      const n = Number((r.budget as Record<string, unknown>)[m]);
+      if (Number.isFinite(n) && n > 0) b[m] = n;
+    }
+    out.budget = b;
+  }
+  return out as Prefs;
+}
+
+// ---- CSV export -------------------------------------------------------------
+
+export function tableCSV(data: Usage, dim: Dim): string {
+  const rows = data.dimensions[dim] || [];
+  const head = ["window", "level", "id", "name", "parent", "calls", "errors", "total_tokens", "input", "output", "cache_read", "cache_write", "cost_usd", "unpriced"];
+  const out = [head.join(",")];
+  for (const w of WINDOWS) {
+    for (const r of rows) {
+      const line = (level: string, x: (typeof rows)[number], parent: string) => {
+        const t = x.windows[w];
+        if (!t.calls && !totalTokens(t)) return;
+        out.push([w, level, x.id, x.label, parent, t.calls, t.errors, totalTokens(t), t.input, t.output, t.cacheRead, t.cacheWrite, t.cost.toFixed(6), t.unpriced].map(csvCell).join(","));
+      };
+      line(dim, r, "");
+      for (const c of r.children || []) line("child", c, r.id);
+    }
+  }
+  return "\uFEFF" + out.join("\n") + "\n";
+}
+
+// ---- http helpers -----------------------------------------------------------
+
+function json(res: ServerResponse, status: number, value: unknown): void {
+  const body = JSON.stringify(value);
+  res.writeHead(status, {
+    "Content-Type": "application/json; charset=utf-8",
+    "Content-Length": Buffer.byteLength(body),
+    "Cache-Control": "no-store",
+    "X-Content-Type-Options": "nosniff",
+  });
+  res.end(body);
+}
+
+function loopbackHost(host: string, port: number): boolean {
+  const v = host.toLowerCase();
+  return v === `127.0.0.1:${port}` || v === `localhost:${port}`;
+}
+
+export function hostOK(req: IncomingMessage, port: number, options: ServerOptions): boolean {
+  const host = String(req.headers.host || "").toLowerCase();
+  if (loopbackHost(host, port)) return true;
+  const extra = String(options.allowHosts || "").toLowerCase().split(/[\s,]+/).filter(Boolean);
+  if (extra.includes("*") || extra.includes(host)) return true;
+  const local = /^(127\.|::1$|::ffff:127\.)/.test(String(req.socket?.remoteAddress || ""));
+  return local && options.trustProxy !== false && Boolean(req.headers["x-forwarded-for"]);
+}
+
+// The origin the browser sees the page at, for its CSP and Origin checks.
+function publicOrigin(req: IncomingMessage): string {
+  const fwd = String(req.headers["x-forwarded-host"] || "").split(",")[0].trim();
+  const host = fwd || String(req.headers.host || "");
+  if (!/^[\w.\-[\]:]+$/.test(host)) return "";
+  const proto = String(req.headers["x-forwarded-proto"] || "").split(",")[0].trim().toLowerCase() === "https" ? "https" : "http";
+  return `${proto}://${host}`;
+}
+
+function originOK(req: IncomingMessage, port: number): boolean {
+  const origin = req.headers.origin;
+  if (!origin || origin === "null") return true;
+  if (origin === `http://127.0.0.1:${port}` || origin === `http://localhost:${port}`) return true;
+  return origin === publicOrigin(req);
+}
+
+// A sandboxed frame's requests carry Origin "null", and the token header
+// makes them preflighted: let that frame read the answer.
+function cors(req: IncomingMessage, res: ServerResponse): void {
+  if (req.headers.origin === "null") {
+    res.setHeader("Access-Control-Allow-Origin", "null");
+    res.setHeader("Access-Control-Allow-Methods", "GET, PUT, OPTIONS");
+    res.setHeader("Access-Control-Allow-Headers", "x-key-usage-token, content-type");
+    res.setHeader("Access-Control-Max-Age", "600");
+    res.setHeader("Vary", "Origin");
+  }
+}
+
+function readBody(req: IncomingMessage, limit = 16 * 1024): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let n = 0;
+    req.on("data", (c: Buffer) => {
+      n += c.length;
+      if (n > limit) {
+        reject(new Error("body too large"));
+        req.destroy();
+        return;
+      }
+      chunks.push(c);
+    });
+    req.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
+    req.on("error", reject);
+  });
+}
+
+const esc = (v: string) => v.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
+
+function parseTokens(raw: string | null): Record<string, string> {
+  if (!raw) return {};
+  try {
+    const value = JSON.parse(Buffer.from(raw, "base64").toString("utf8"));
+    const out: Record<string, string> = {};
+    for (const [k, v] of Object.entries(value || {})) {
+      if (/^[a-z0-9-]{1,40}$/i.test(k) && typeof v === "string" && v.length <= 160 && !/[;{}<>]/.test(v)) out[k] = v;
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+const TYPES: Record<string, string> = {
+  ".js": "text/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".woff2": "font/woff2",
+  ".json": "application/json",
+};
+
+// Theme changes keep reaching the page after the launcher navigated away:
+// Magpie's window still posts them to this frame.
+const BRIDGE = `(() => {
+  const themed = [];
+  addEventListener("message", (e) => {
+    const m = e.data;
+    if (!m || m.magpie !== 1 || e.source !== parent || m.event !== "theme") return;
+    for (const fn of themed) { try { fn(m.data); } catch {} }
+  });
+  window.magpie = { onTheme(fn) { themed.push(fn); } };
+  if (parent !== window) parent.postMessage({ magpie: 1, id: 1, method: "hello" }, "*");
+})();`;
+
+let cachedBuild = "";
+export function buildId(dir = uiDir()): string {
+  if (cachedBuild) return cachedBuild;
+  try {
+    const h = createHash("sha256");
+    h.update(VERSION);
+    for (const f of ["index.html", "assets/app.js", "assets/style.css"]) {
+      const p = join(dir, f);
+      if (existsSync(p)) h.update(readFileSync(p));
+    }
+    cachedBuild = h.digest("hex").slice(0, 16);
+  } catch {
+    cachedBuild = `v${VERSION}`;
+  }
+  return cachedBuild;
+}
+
+async function probe(port: number): Promise<{ name?: string; build?: string } | null> {
+  try {
+    const res = await fetch(`http://127.0.0.1:${port}/healthz`, { signal: AbortSignal.timeout(1200) });
+    if (!res.ok) return null;
+    const body = (await res.json()) as { name?: string; build?: string };
+    return body?.name === PLUGIN_NAME ? body : null;
+  } catch {
+    return null;
+  }
+}
+
+// ---- the service ------------------------------------------------------------
+
+export interface Started {
+  port: number;
+  token: string;
+  reused?: boolean;
+  close: () => Promise<void>;
+}
+
+export async function startServer(options: ServerOptions = {}): Promise<Started> {
+  const wanted = Number(options.port);
+  const requestedPort = Number.isInteger(wanted) && wanted >= 0 && wanted < 65536 ? wanted : 3517;
+  const token = randomBytes(24).toString("base64url");
+  const dir = options.uiDir || uiDir();
+  const load = options.load || ((since: number) => loadCalls(since, options));
+  const settings = options.settings || (() => readMagpieSettings(options));
+  const clock = options.now || (() => Date.now());
+  const prefsPath = prefsFile(options);
+  let boundPort = requestedPort;
+  let cache: { at: number; data: Usage | null; pending: Promise<Usage> | null; error: string } = { at: 0, data: null, pending: null, error: "" };
+
+  async function refresh(): Promise<Usage> {
+    if (cache.pending) return cache.pending;
+    const pending = (async () => {
+      const s = await settings();
+      const display = resolveDisplay(s.raw as never, options, s.from);
+      const now = clock();
+      const got = await load(earliestStart(now, display.timeZone));
+      const data = aggregate(got.calls, { now, timeZone: display.timeZone });
+      return { ...data, source: got.source, display, version: VERSION } as Usage;
+    })()
+      .then((data) => {
+        cache = { at: Date.now(), data, pending: null, error: "" };
+        return data;
+      })
+      .catch((e: Error) => {
+        cache = { ...cache, pending: null, error: e?.message || String(e) };
+        if (cache.data) return cache.data;
+        throw e;
+      });
+    cache.pending = pending;
+    return pending;
+  }
+
+  async function data(fresh: boolean): Promise<Usage> {
+    if (!fresh && cache.data) {
+      const stale = Date.now() - cache.at >= CACHE_MS;
+      if (stale) void refresh().catch(() => {});
+      return { ...cache.data, stale, refreshError: cache.error };
+    }
+    const d = await refresh();
+    return { ...d, stale: false, refreshError: cache.error };
+  }
+
+  async function readPrefs(): Promise<Prefs> {
+    try {
+      return cleanPrefs(JSON.parse(await readFile(prefsPath, "utf8")));
+    } catch {
+      return {};
+    }
+  }
+
+  async function writePrefs(next: unknown): Promise<Prefs> {
+    const merged = cleanPrefs({ ...(await readPrefs()), ...cleanPrefs(next) });
+    await mkdir(dirname(prefsPath), { recursive: true });
+    const tmp = `${prefsPath}.${process.pid}.tmp`;
+    await writeFile(tmp, JSON.stringify(merged, null, 2), { mode: 0o600 });
+    await rename(tmp, prefsPath);
+    return merged;
+  }
+
+  async function page(req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> {
+    const lang = String(url.searchParams.get("lang") || "en").slice(0, 12);
+    const theme = url.searchParams.get("theme") === "dark" ? "dark" : "light";
+    const vars = Object.entries(parseTokens(url.searchParams.get("tokens")))
+      .map(([k, v]) => `--magpie-${k}:${v}`)
+      .join(";");
+    let html = await readFile(join(dir, "index.html"), "utf8");
+    html = html
+      .replace("<html", `<html data-theme="${theme}" class="${theme === "dark" ? "dark" : ""}" style="${esc(vars)}"`)
+      .replace("<head>", `<head>\n<meta name="key-usage-token" content="${esc(token)}">\n<meta name="key-usage-lang" content="${esc(lang)}">\n<script src="./bridge.js"></script>`);
+    const pub = publicOrigin(req);
+    const own = `http://127.0.0.1:${boundPort} http://localhost:${boundPort}${pub && !pub.endsWith(`:${boundPort}`) ? ` ${pub}` : ""}`;
+    res.writeHead(200, {
+      "Content-Type": "text/html; charset=utf-8",
+      "Cache-Control": "no-store",
+      "Content-Security-Policy": `default-src 'self' ${own}; script-src 'self' ${own}; style-src 'self' 'unsafe-inline' ${own}; img-src 'self' data: ${own}; font-src 'self' data: ${own}; connect-src 'self' ${own}; base-uri 'none'; form-action 'none'`,
+      "X-Content-Type-Options": "nosniff",
+      "Referrer-Policy": "no-referrer",
+    });
+    res.end(req.method === "HEAD" ? undefined : html);
+  }
+
+  const handler = async (req: IncomingMessage, res: ServerResponse) => {
+    try {
+      if (!hostOK(req, boundPort, options)) {
+        console.error(`[key-usage] refused Host ${JSON.stringify(req.headers.host)}; add it to the plugin's "allowHosts" option if it is yours`);
+        return json(res, 403, { error: `invalid host ${req.headers.host}: add it to this plugin's "allowHosts" option` });
+      }
+      const url = new URL(req.url || "/", "http://127.0.0.1");
+      const api = url.pathname.startsWith("/api/");
+      if (api) cors(req, res);
+      if (req.method === "OPTIONS" && api) {
+        res.writeHead(204, { "Cache-Control": "no-store" });
+        return res.end();
+      }
+      const writable = req.method === "PUT" && url.pathname === "/api/prefs";
+      if (req.method !== "GET" && req.method !== "HEAD" && !writable) return json(res, 405, { error: "method not allowed" });
+
+      if (url.pathname === "/healthz") return json(res, 200, { ok: true, name: PLUGIN_NAME, version: VERSION, build: buildId(dir) });
+      if (url.pathname === "/" || url.pathname === "/index.html") {
+        if (!originOK(req, boundPort)) return json(res, 403, { error: "invalid origin" });
+        return await page(req, res, url);
+      }
+      if (url.pathname === "/bridge.js") {
+        res.writeHead(200, { "Content-Type": "text/javascript; charset=utf-8", "Cache-Control": "no-cache" });
+        return res.end(req.method === "HEAD" ? undefined : BRIDGE);
+      }
+
+      if (api) {
+        if (!originOK(req, boundPort)) return json(res, 403, { error: "invalid origin" });
+        const given = req.headers["x-key-usage-token"] || url.searchParams.get("token");
+        if (given !== token) return json(res, 401, { error: "missing or invalid token" });
+        if (url.pathname === "/api/usage") return json(res, 200, await data(url.searchParams.get("fresh") === "1"));
+        if (url.pathname === "/api/prefs") {
+          if (req.method === "PUT") {
+            let body: unknown;
+            try {
+              body = JSON.parse(await readBody(req));
+            } catch {
+              return json(res, 400, { error: "invalid JSON" });
+            }
+            return json(res, 200, await writePrefs(body));
+          }
+          return json(res, 200, await readPrefs());
+        }
+        if (url.pathname === "/api/export.csv") {
+          const q = url.searchParams.get("dim") as Dim;
+          const dim: Dim = (DIMS as readonly string[]).includes(q) ? q : "key";
+          const body = tableCSV(await data(false), dim);
+          res.writeHead(200, {
+            "Content-Type": "text/csv; charset=utf-8",
+            "Content-Disposition": `attachment; filename="magpie-key-usage-${dim}-${new Date().toISOString().slice(0, 10)}.csv"`,
+            "Cache-Control": "no-store",
+          });
+          return res.end(body);
+        }
+        return json(res, 404, { error: "not found" });
+      }
+
+      // the built page's own files
+      const rel = normalize(decodeURIComponent(url.pathname)).replace(/^([/\\])+/, "");
+      const file = join(dir, rel);
+      if (!rel || rel.includes("..") || !file.startsWith(dir + sep) || !existsSync(file)) return json(res, 404, { error: "not found" });
+      const body = await readFile(file);
+      // A module script is always fetched in CORS mode, and the page in
+      // Magpie's sandboxed frame has an opaque origin ("null"): let it load
+      // the page's own built files, which hold no data.
+      if (req.headers.origin === "null") {
+        res.setHeader("Access-Control-Allow-Origin", "null");
+        res.setHeader("Vary", "Origin");
+      }
+      res.writeHead(200, {
+        "Content-Type": TYPES[extname(file)] || "application/octet-stream",
+        "Content-Length": body.length,
+        "Cache-Control": "no-cache",
+        "X-Content-Type-Options": "nosniff",
+      });
+      return res.end(req.method === "HEAD" ? undefined : body);
+    } catch (e) {
+      return json(res, 500, { error: (e as Error)?.message || "key usage failed" });
+    }
+  };
+
+  const bind = () =>
+    new Promise<Server>((resolve, reject) => {
+      const s = createServer(handler);
+      s.once("error", reject);
+      s.once("listening", () => {
+        s.off("error", reject);
+        resolve(s);
+      });
+      s.listen(requestedPort, "127.0.0.1");
+    });
+
+  const stop = (s: Server) =>
+    new Promise<void>((resolve) => {
+      s.close(() => resolve());
+      s.closeIdleConnections?.();
+    });
+
+  // A host on its way out (Magpie's rolling update) can hold the port for a
+  // moment. Wait for it; a live copy of this very build is good enough, but
+  // keep trying to take the port over so the page survives that copy leaving.
+  let server: Server | null = null;
+  for (let attempt = 0; attempt < 16 && !server; attempt += 1) {
+    try {
+      server = await bind();
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException)?.code !== "EADDRINUSE") throw e;
+      const running = await probe(requestedPort);
+      if (running && running.build === buildId(dir)) {
+        let stopped = false;
+        let taken: Server | null = null;
+        void (async () => {
+          while (!stopped && !taken) {
+            await new Promise((r) => setTimeout(r, 1000));
+            try {
+              taken = await bind();
+              if (stopped) await stop(taken);
+            } catch (err) {
+              if ((err as NodeJS.ErrnoException)?.code !== "EADDRINUSE") return;
+            }
+          }
+        })();
+        return { port: requestedPort, token: "", reused: true, close: async () => { stopped = true; if (taken) await stop(taken); } };
+      }
+      await new Promise((r) => setTimeout(r, 100));
+    }
+  }
+  if (!server) throw new Error(`port ${requestedPort} is in use by something else; set this plugin's "port" option`);
+  const addr = server.address();
+  boundPort = typeof addr === "object" && addr ? addr.port : requestedPort;
+  if (!options.load) void refresh().catch(() => {});
+  const s = server;
+  return { port: boundPort, token, close: () => stop(s) };
+}
