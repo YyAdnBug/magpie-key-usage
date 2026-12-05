@@ -44,8 +44,8 @@
   "magpie": {
     "name": "magpie-key-usage",
     "summary": {
-      "en": "Token usage by gateway key, down to each key's models, with today, the last 7 days and this month side by side; also by model, upstream account and agent, with trend charts, token mix, share, heatmap and a monthly budget.",
-      "zh": "按网关 Key 统计 Token 用量，可展开到每个 Key 用的模型；今天、近 7 天、本月并排对比，也可按模型、上游账号和 Agent 查看，附趋势图、Token 构成、占比、时段热力图和月度预算。"
+      "en": "Token usage by gateway key, down to each key's models: today, the last 7 days and this month at a glance, and any range you pick against the span before it; also by model, upstream account and agent, with trend charts, token mix, share, heatmap, a monthly budget, and the range printed as a receipt, a bill or a share card.",
+      "zh": "按网关 Key 统计 Token 用量，可展开到每个 Key 用的模型；今天、近 7 天、本月一目了然，也可以任选时间范围并和上一个同等时段对比；可按模型、上游账号和 Agent 查看，附趋势图、Token 构成、占比、时段热力图和月度预算，还能把所选范围打印成小票、账单或分享卡。"
     },
     "page": {
       "title": "Key usage",
