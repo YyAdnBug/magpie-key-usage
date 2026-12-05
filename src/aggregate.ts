@@ -502,6 +502,8 @@ function findAnomalies(
 ): Anomaly[] {
   const out: (Anomaly & { score: number })[] = [];
   const all = [...today.key.values()].reduce((a, b) => a + b, 0);
+  // a ledger with nothing in the 7 days before has no usual day to compare with
+  if (![...usual.key.values()].some((v) => v > 0)) return [];
   for (const dim of ["key", "model"] as const) {
     for (const [id, v] of today[dim]) {
       const mean = (usual[dim].get(id) ?? 0) / 7;

@@ -29,7 +29,6 @@ export function RangePicker() {
   const [open, setOpen] = useState(false);
   const [sel, setSel] = useState<DateRange | undefined>();
   const today = toDate(u.startDays.today);
-  const first = u.firstDay ? toDate(u.firstDay) : undefined;
 
   const onOpen = (o: boolean) => {
     if (o) setSel({ from: toDate(u.range.fromDay), to: toDate(u.range.toDay) });
@@ -81,7 +80,7 @@ export function RangePicker() {
                 defaultMonth={sel?.from ? new Date(sel.from.getFullYear(), sel.from.getMonth() - (sel.to && sel.to.getMonth() !== sel.from.getMonth() ? 0 : 1), 1) : today}
                 selected={sel}
                 onSelect={setSel}
-                disabled={[{ after: today }, ...(first ? [{ before: first }] : [])]}
+                disabled={{ after: today }}
                 locale={w.lang === "zh" ? zhCN : enUS}
                 weekStartsOn={1}
               />

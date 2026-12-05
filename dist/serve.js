@@ -590,6 +590,7 @@ var ANOMALY_MIN = 1e5;
 function findAnomalies(today, usual, dims) {
   const out = [];
   const all = [...today.key.values()].reduce((a, b) => a + b, 0);
+  if (![...usual.key.values()].some((v) => v > 0)) return [];
   for (const dim of ["key", "model"]) {
     for (const [id, v] of today[dim]) {
       const mean = (usual[dim].get(id) ?? 0) / 7;

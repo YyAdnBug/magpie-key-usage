@@ -255,6 +255,9 @@ describe("days, highlights and anomalies", () => {
     const keys = a.filter((x) => x.dim === "key");
     expect(keys.map((x) => x.id)).toEqual(["burst"]);
     expect(keys[0].usual).toBe(50_010);
+    // a ledger that starts today has no usual day: nothing is flagged
+    const fresh = aggregate([mk(t(12, 4, 9), { callerKeyId: "new", input: 1_000_000 })], { now: at(2026, 12, 4, TZ, 22), timeZone: TZ });
+    expect(fresh.anomalies).toEqual([]);
   });
 
   test("a filter narrows everything to one key and one model", () => {
