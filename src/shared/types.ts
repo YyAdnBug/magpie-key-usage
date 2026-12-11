@@ -248,6 +248,8 @@ export interface Prefs {
   trendCum?: boolean;
   budget?: { tokens?: number; cost?: number };
   keyBudgets?: Record<string, { tokens?: number; cost?: number }>; // a month's, by key id
+  keyExpiry?: Record<string, string>; // the last day a key is meant to be used (YYYY-MM-DD), by key id
+  boardNoKey?: boolean; // the leaderboard lists the calls without a gateway key too
   units?: "auto" | "zh" | "en";
   live?: boolean;
   boardBy?: "total" | "calls" | "cost" | "errors";

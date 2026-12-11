@@ -238,7 +238,9 @@ describe("the service", () => {
     const calls = [mk(1, "alpha", 900_000), mk(2, "beta", 100_000), ...Array.from({ length: 5 }, () => mk(3, "beta", 10, true))];
     const display = resolveDisplay({ timeZone: "Asia/Tokyo", lang: "zh" }, {}, "cli");
     const u = { ...aggregate(calls, { now, timeZone: "Asia/Tokyo", range: { preset: "yesterday" } }), display } as Usage;
-    const zh = digestText(u, display, { keyBudgets: { alpha: { tokens: 1_000_000 } } }).text;
+    const zh = digestText(u, display, { keyBudgets: { alpha: { tokens: 1_000_000 } }, keyExpiry: { beta: "2026-12-07", alpha: "2027-03-01" } }).text;
+    expect(zh).toContain("beta 还有 2 天到期（2026-12-07）");
+    expect(zh).not.toContain("alpha 还有");
     expect(zh).toContain("Key 用量 · 昨日摘要（2026-12-04）");
     expect(zh).toContain("1. alpha 900K（90%）");
     expect(zh).toContain("错误 5 次");
@@ -253,6 +255,7 @@ describe("the service", () => {
     expect(cleanPrefs({ range: "forever", sortWin: "x" })).toEqual({});
     expect(cleanPrefs(null)).toEqual({});
     expect(cleanPrefs({ budget: [] })).toEqual({});
+    expect(cleanPrefs({ keyExpiry: { k1: "2027-01-31", k2: "soon", "": "2027-01-01" }, boardNoKey: true })).toEqual({ keyExpiry: { k1: "2027-01-31" }, boardNoKey: true });
     expect(cleanPrefs({ keyBudgets: { k1: { cost: "50", tokens: -1 }, k2: { cost: 0 }, "": { cost: 1 } }, live: true, boardBy: "cost", healthBy: "nope" })).toEqual({ keyBudgets: { k1: { cost: 50 } }, live: true, boardBy: "cost" });
   });
 

@@ -2,10 +2,10 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { AlertCircle } from "lucide-react";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { AnomalyBanner } from "@/components/AnomalyBanner";
-import { HealthPanel, SavingsPanel } from "@/components/CarePanels";
+import { HealthPanel } from "@/components/CarePanels";
 import { Loading } from "@/components/Loading";
 import { DetailTable } from "@/components/DetailTable";
-import { FunFacts, KeyBoard } from "@/components/FunPanels";
+import { KeyBoard } from "@/components/FunPanels";
 import { LivePanel } from "@/components/LivePanel";
 import { HeatPanel, InsightsPanel, MixPanel, SharePanel } from "@/components/Panels";
 import { RangeBar } from "@/components/RangeBar";
@@ -15,7 +15,6 @@ import { Toolbar } from "@/components/Toolbar";
 import { Tools } from "@/components/Tools";
 import { TrendPanel } from "@/components/TrendPanel";
 import { Wrapped } from "@/components/Wrapped";
-import { BadgesPanel, CalendarPanel } from "@/components/YearPanels";
 import { BOOT_LANG, getPrefs, savePrefs, useUsage, useYear } from "@/lib/api";
 import { fmtFor, rangeOf, useCtx, UsageCtx } from "@/lib/context";
 import { words } from "@/lib/i18n";
@@ -122,22 +121,12 @@ export function App() {
               <SharePanel />
             </div>
             <InsightsPanel />
-            <div className="grid gap-3 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.6fr)]">
-              <FunFacts />
-              <KeyBoard />
-            </div>
-            <div className="grid gap-3 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.6fr)]">
-              <SavingsPanel />
-              <HealthPanel />
-            </div>
+            <KeyBoard />
+            <HealthPanel />
             <DetailTable />
             <div className="grid gap-3 xl:grid-cols-[minmax(0,2fr)_minmax(0,1fr)]">
               <RecentCalls />
               <HeatPanel />
-            </div>
-            <div className="grid gap-3 xl:grid-cols-[minmax(0,1.7fr)_minmax(0,1fr)]">
-              <CalendarPanel />
-              <BadgesPanel />
             </div>
             <Footer />
             <PrintDialog open={print != null} onOpenChange={(o) => !o && setPrint(null)} initial={print ?? "receipt"} />

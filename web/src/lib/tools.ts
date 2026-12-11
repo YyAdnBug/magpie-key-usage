@@ -2,6 +2,7 @@
 // save, and two spans or two items side by side. Tested directly.
 import { cacheHitRate, metricOf, totalTokens } from "@shared/metrics";
 import { money, pct, type Fmt } from "@shared/format";
+import { daysLeft, SOON_DAYS } from "@shared/expiry";
 import type { Metric, Prefs, Row, Totals, Usage } from "@shared/types";
 import type { Words } from "./i18n";
 import { rowLabel } from "./model";
@@ -10,7 +11,7 @@ import { rowLabel } from "./model";
 
 export interface Alert {
   id: string;
-  kind: "anomaly" | "budget" | "errors";
+  kind: "anomaly" | "budget" | "errors" | "expiry";
   level: "warn" | "bad";
   tag: string;
   text: string;
@@ -41,6 +42,20 @@ export function budgetAlerts(u: Usage, prefs: Prefs, w: Words): Alert[] {
   }
   // over first
   return out.sort((a, b) => (a.level === b.level ? 0 : a.level === "bad" ? -1 : 1));
+}
+
+// A key past its last day, or within a week of it; gone first. A key with no
+// calls in the data is named by its id.
+export function expiryAlerts(u: Usage, prefs: Prefs, w: Words, options: Row[] = u.dimensions.key): Alert[] {
+  const out: (Alert & { n: number })[] = [];
+  for (const [id, day] of Object.entries(prefs.keyExpiry ?? {})) {
+    const n = daysLeft(day, u.startDays.today);
+    if (n > SOON_DAYS) continue;
+    const row = options.find((r) => r.id === id) ?? u.dimensions.key.find((r) => r.id === id);
+    const name = row ? rowLabel(row, w).name : id;
+    out.push({ id: `expiry:${id}`, kind: "expiry", level: n < 0 ? "bad" : "warn", tag: w.alertExpiryTag, text: n < 0 ? w.alertExpired(name, day) : w.alertExpires(name, day, n), n });
+  }
+  return out.sort((a, b) => a.n - b.n).map(({ n: _n, ...a }) => a);
 }
 
 // An upstream failing a fifth of today's calls or more (10 calls at least).

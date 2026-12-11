@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { ArrowLeftRight, Check, Download, FileStack, Keyboard, PartyPopper, Printer, RefreshCw, Send, Settings2, Wallet } from "lucide-react";
+import { ArrowLeftRight, Check, Download, FileStack, Keyboard, PartyPopper, Printer, RefreshCw, Send, Settings2, Wallet, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuRadioGroup, DropdownMenuRadioItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
@@ -12,6 +12,7 @@ import { KINDS } from "@/print/kinds";
 import { useCtx } from "@/lib/context";
 import { cn } from "@/lib/utils";
 import { compact, money, parseAmount } from "@shared/format";
+import { daysLeft } from "@shared/expiry";
 import { totalTokens } from "@shared/metrics";
 import { rowLabel } from "@/lib/model";
 import { METRICS, type Metric, type Prefs } from "@shared/types";
@@ -132,7 +133,7 @@ export function Toolbar({ onRefresh }: { onRefresh: () => void }) {
 
       <Button variant="outline" size="sm" onClick={() => setBudget(true)}>
         <Wallet />
-        {w.budget}
+        {w.budgetAndExpiry}
       </Button>
       <Button variant="outline" size="icon-sm" onClick={onRefresh} disabled={loading} title={w.refresh} aria-label={w.refresh}>
         <RefreshCw className={cn(loading && "animate-spin")} />
@@ -189,7 +190,9 @@ function CopyButton({ text }: { text: string }) {
 // never fires. Save on the button, and on Enter in any field.
 function BudgetDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (o: boolean) => void }) {
   const { w, f, prefs, setPrefs, options } = useCtx();
-  const [tab, setTab] = useState<"all" | "key">("all");
+  const { u } = useCtx();
+  const [tab, setTab] = useState<"all" | "key" | "expiry">("all");
+  const [expiry, setExpiry] = useState<Record<string, string>>({});
   const [tokens, setTokens] = useState("");
   const [cost, setCost] = useState("");
   const [perKey, setPerKey] = useState<Record<string, { tokens: string; cost: string }>>({});
@@ -199,6 +202,7 @@ function BudgetDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (o:
       setTokens(prefs.budget?.tokens ? String(prefs.budget.tokens) : "");
       setCost(prefs.budget?.cost ? String(prefs.budget.cost) : "");
       setPerKey(Object.fromEntries(Object.entries(prefs.keyBudgets ?? {}).map(([id, b]) => [id, { tokens: b.tokens ? String(b.tokens) : "", cost: b.cost ? String(b.cost) : "" }])));
+      setExpiry({ ...(prefs.keyExpiry ?? {}) });
       setBad(false);
     }
     onOpenChange(o);
@@ -215,7 +219,8 @@ function BudgetDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (o:
       else if (kt > 0 || kc > 0) kb[id] = { ...(kt > 0 ? { tokens: kt } : {}), ...(kc > 0 ? { cost: kc } : {}) };
     }
     if (wrong) return setBad(true);
-    setPrefs({ budget: { ...(t > 0 ? { tokens: t } : {}), ...(c > 0 ? { cost: c } : {}) }, keyBudgets: kb });
+    const ke = Object.fromEntries(Object.entries(expiry).filter(([, d]) => /^\d{4}-\d{2}-\d{2}$/.test(d)));
+    setPrefs({ budget: { ...(t > 0 ? { tokens: t } : {}), ...(c > 0 ? { cost: c } : {}) }, keyBudgets: kb, keyExpiry: ke });
     onOpenChange(false);
   };
   const enter = (e: React.KeyboardEvent) => {
@@ -224,18 +229,22 @@ function BudgetDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (o:
       save();
     }
   };
+  // every gateway key seen, and any with an expiry that no longer shows up
+  const keyRows = options.key.filter((r) => r.kind !== "none");
+  const gone = Object.keys(expiry).filter((id) => !keyRows.some((r) => r.id === id));
   const setOne = (id: string, part: "tokens" | "cost", v: string) => setPerKey({ ...perKey, [id]: { ...(perKey[id] ?? { tokens: "", cost: "" }), [part]: v } });
   return (
     <Dialog open={open} onOpenChange={onOpen}>
-      <DialogContent className={cn(tab === "key" ? "sm:max-w-2xl" : "sm:max-w-md")} onOpenAutoFocus={() => onOpen(true)}>
+      <DialogContent className={cn(tab === "all" ? "sm:max-w-md" : "sm:max-w-2xl")} onOpenAutoFocus={() => onOpen(true)}>
         <DialogHeader>
-          <DialogTitle>{w.budgetTitle}</DialogTitle>
-          <DialogDescription>{tab === "all" ? w.budgetHint : w.budgetByKeyHint}</DialogDescription>
+          <DialogTitle>{tab === "expiry" ? w.budgetAndExpiry : w.budgetTitle}</DialogTitle>
+          <DialogDescription>{tab === "all" ? w.budgetHint : tab === "key" ? w.budgetByKeyHint : w.expiryHint}</DialogDescription>
         </DialogHeader>
-        <Tabs value={tab} onValueChange={(v) => setTab(v as "all" | "key")}>
+        <Tabs value={tab} onValueChange={(v) => setTab(v as "all" | "key" | "expiry")}>
           <TabsList>
             <TabsTrigger value="all">{w.budgetAll}</TabsTrigger>
             <TabsTrigger value="key">{w.budgetByKey}</TabsTrigger>
+            <TabsTrigger value="expiry">{w.expiryTab}</TabsTrigger>
           </TabsList>
         </Tabs>
         {tab === "all" ? (
@@ -248,6 +257,37 @@ function BudgetDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (o:
               <Label htmlFor="b-cost">{w.budgetCost}</Label>
               <Input id="b-cost" value={cost} onChange={(e) => setCost(e.target.value)} onKeyDown={enter} inputMode="decimal" autoComplete="off" />
             </div>
+          </div>
+        ) : tab === "expiry" ? (
+          <div className="max-h-[50vh] overflow-auto rounded-md border">
+            <div className="sticky top-0 z-10 grid grid-cols-[minmax(0,1fr)_160px_96px_28px] gap-2 border-b bg-background px-3 py-1.5 text-[11px] text-muted-foreground">
+              <span>{w.key}</span>
+              <span>{w.expiryDate}</span>
+              <span className="text-right">{w.expiryLeft}</span>
+              <span />
+            </div>
+            {[...keyRows.map((r) => ({ id: r.id, name: rowLabel(r, w).name })), ...gone.map((id) => ({ id, name: id }))].map(({ id, name }) => {
+              const d = expiry[id] ?? "";
+              const n = d ? daysLeft(d, u.startDays.today) : null;
+              return (
+                <div key={id} className="grid grid-cols-[minmax(0,1fr)_160px_96px_28px] items-center gap-2 border-b px-3 py-1.5 last:border-0">
+                  <span className="truncate text-xs font-medium" title={id}>
+                    {name}
+                  </span>
+                  <Input type="date" className="h-7 text-xs tabular-nums" value={d} onChange={(e) => setExpiry({ ...expiry, [id]: e.target.value })} onKeyDown={enter} aria-label={`${name} ${w.expiryDate}`} />
+                  <span className={cn("text-right text-[11px] tabular-nums", n == null ? "text-muted-foreground" : n < 0 ? "font-semibold text-destructive" : n <= 7 ? "text-up" : "text-muted-foreground")}>
+                    {n == null ? w.expiryNone : n < 0 ? w.expiredTag : n === 0 ? w.expiresToday : w.daysLeft(n)}
+                  </span>
+                  {d ? (
+                    <Button variant="ghost" size="icon-sm" className="size-6" aria-label={`${w.clear} ${name}`} title={w.clear} onClick={() => setExpiry(Object.fromEntries(Object.entries(expiry).filter(([k]) => k !== id)))}>
+                      <X />
+                    </Button>
+                  ) : (
+                    <span />
+                  )}
+                </div>
+              );
+            })}
           </div>
         ) : (
           <div className="max-h-[50vh] overflow-auto rounded-md border">
@@ -279,7 +319,8 @@ function BudgetDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (o:
               if (tab === "all") {
                 setTokens("");
                 setCost("");
-              } else setPerKey({});
+              } else if (tab === "key") setPerKey({});
+              else setExpiry({});
             }}
           >
             {w.clear}

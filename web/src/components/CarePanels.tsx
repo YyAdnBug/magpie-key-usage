@@ -1,63 +1,15 @@
-// Ways to save over the picked range, and how the upstream accounts and
-// models are holding up: their errors, and the calls that failed.
-import { Cpu, Database, PiggyBank } from "lucide-react";
-import { Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+// How the upstream accounts and models are holding up: their errors, and
+// the calls that failed.
+import { Card, CardAction, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { Spark } from "@/charts/Spark";
 import { useCtx } from "@/lib/context";
 import { labelOf, rangeName, rowLabel } from "@/lib/model";
-import { savings } from "@/lib/tools";
 import { cn } from "@/lib/utils";
-import { money, pct } from "@shared/format";
+import { pct } from "@shared/format";
 import { md } from "@shared/zone";
 
 const Sub = ({ children }: { children: React.ReactNode }) => <span className="ml-1.5 text-[11px] font-normal text-muted-foreground">· {children}</span>;
-
-export function SavingsPanel() {
-  const { u, w, f } = useCtx();
-  const list = savings(u, f, w);
-  const total = list.reduce((a, s) => a + s.save, 0);
-  return (
-    <Card className="gap-2">
-      <CardHeader>
-        <CardTitle>
-          {w.savings}
-          <Sub>{rangeName(u, w)}</Sub>
-        </CardTitle>
-      </CardHeader>
-      <CardContent className="grid gap-2">
-        {!list.length ? (
-          <div className="flex flex-col items-center gap-2 py-6 text-center text-xs text-muted-foreground">
-            <PiggyBank className="size-6 opacity-60" />
-            {w.savingsNone}
-          </div>
-        ) : (
-          <>
-            <div className="flex items-center gap-2 rounded-lg bg-down/10 px-3 py-2 text-down">
-              <PiggyBank className="size-4" />
-              <span className="text-sm font-semibold">{w.savingsUpTo(money(total, f))}</span>
-            </div>
-            <ul className="grid max-h-[300px] gap-1.5 overflow-auto">
-              {list.map((s) => {
-                const Icon = s.kind === "model" ? Cpu : Database;
-                return (
-                  <li key={s.id} className="flex items-start gap-2.5 rounded-lg border px-2.5 py-2">
-                    <span className="mt-0.5 grid size-6 shrink-0 place-items-center rounded-md bg-primary/10 text-primary">
-                      <Icon className="size-3.5" />
-                    </span>
-                    <span className="min-w-0 flex-1 text-[12px] leading-snug">{s.text}</span>
-                    <b className="shrink-0 text-[12px] font-semibold text-down tabular-nums">−{money(s.save, f)}</b>
-                  </li>
-                );
-              })}
-            </ul>
-          </>
-        )}
-        <CardDescription className="text-[10.5px]">{w.savingsNote}</CardDescription>
-      </CardContent>
-    </Card>
-  );
-}
 
 const rateTone = (r: number) => (r >= 0.1 ? "text-destructive" : r >= 0.02 ? "text-up" : "text-down");
 const dotTone = (r: number) => (r >= 0.1 ? "bg-destructive" : r >= 0.02 ? "bg-up" : "bg-down");
@@ -93,9 +45,9 @@ export function HealthPanel() {
           </ToggleGroup>
         </CardAction>
       </CardHeader>
-      <CardContent className="grid gap-3 md:grid-cols-[minmax(0,1.3fr)_minmax(0,1fr)]">
-        <div className="max-h-[300px] overflow-auto">
-          <div className="sticky top-0 grid grid-cols-[minmax(0,1fr)_52px_44px_56px_64px] gap-2 border-b bg-card pb-1 text-[11px] text-muted-foreground">
+      <CardContent className="grid max-h-[320px] items-start gap-3 overflow-auto md:grid-cols-[minmax(0,1.3fr)_minmax(0,1fr)]">
+        <div>
+          <div className="sticky top-0 z-10 grid grid-cols-[minmax(0,1fr)_52px_44px_56px_64px] gap-2 border-b bg-card pb-1 text-[11px] text-muted-foreground">
             <span>{w.name}</span>
             <span className="text-right">{w.m_calls}</span>
             <span className="text-right">{w.fail}</span>
@@ -124,12 +76,13 @@ export function HealthPanel() {
             );
           })}
         </div>
-        <div className="min-w-0">
-          <div className="mb-1 text-[11px] font-semibold text-muted-foreground">{w.failedCalls}</div>
+        {/* a short list stays in view while the table scrolls */}
+        <div className="min-w-0 md:sticky md:top-0">
+          <div className="sticky top-0 z-10 border-b bg-card pb-1 text-[11px] font-semibold text-muted-foreground">{w.failedCalls}</div>
           {!failed.length ? (
             <div className="py-6 text-center text-xs text-muted-foreground">{w.noFailures}</div>
           ) : (
-            <ul className="grid max-h-[276px] gap-px overflow-auto text-[11.5px]">
+            <ul className="grid gap-px pt-1 text-[11.5px]">
               {failed.map((c, i) => (
                 <li key={`${c.t}${i}`} className="grid grid-cols-[64px_minmax(0,1fr)] gap-2 rounded px-1 py-1 hover:bg-muted/60">
                   <span className="text-muted-foreground tabular-nums">{when(c.t)}</span>

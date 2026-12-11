@@ -50,8 +50,8 @@ export function RecentCalls() {
         )}
       </CardHeader>
       <CardContent>
-        {/* a fixed height that scrolls, its header kept in view */}
-        <div className="max-h-[420px] overflow-auto [&_[data-slot=table-container]]:overflow-visible">
+        {/* a fixed height that scrolls at the card's edge, its header kept in view */}
+        <div className="-mx-4 max-h-[420px] overflow-auto px-4 [&_[data-slot=table-container]]:overflow-visible">
           <Table className="table-fixed text-[11.5px]">
             <TableHeader className="sticky top-0 z-10 bg-card shadow-[0_1px_0_var(--border)]">
               <TableRow>

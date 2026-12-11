@@ -72,6 +72,7 @@ const ok = {
   live: (v: unknown) => typeof v === "boolean",
   boardBy: (v: unknown) => ["total", "calls", "cost", "errors"].includes(v as string),
   healthBy: (v: unknown) => ["upstream", "model"].includes(v as string),
+  boardNoKey: (v: unknown) => typeof v === "boolean",
 };
 
 // { tokens?, cost? }, positive numbers only; null for nothing left
@@ -110,6 +111,13 @@ export function cleanPrefs(raw: unknown): Prefs {
       if (id && id.length <= 400 && one && Object.keys(one).length) kb[id] = one;
     }
     out.keyBudgets = kb;
+  }
+  if (r.keyExpiry && typeof r.keyExpiry === "object" && !Array.isArray(r.keyExpiry)) {
+    const ke: Record<string, string> = {};
+    for (const [id, v] of Object.entries(r.keyExpiry as Record<string, unknown>).slice(0, 500)) {
+      if (id && id.length <= 400 && typeof v === "string" && /^\d{4}-\d{2}-\d{2}$/.test(v)) ke[id] = v;
+    }
+    out.keyExpiry = ke;
   }
   return out as Prefs;
 }

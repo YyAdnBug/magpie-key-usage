@@ -12,7 +12,7 @@ import { printout } from "../web/src/print/data";
 import { code } from "../web/src/print/more";
 import { badges, duration, forScale, health, leaderboard, nice, persona, swing } from "../web/src/lib/fun";
 import { year } from "../src/fun";
-import { budgetAlerts, facts, savings, shifts, upstreamAlerts } from "../web/src/lib/tools";
+import { budgetAlerts, expiryAlerts, facts, savings, shifts, upstreamAlerts } from "../web/src/lib/tools";
 
 const TZ = "Asia/Tokyo";
 const NOW = at(2026, 12, 4, TZ, 23);
@@ -269,6 +269,27 @@ describe("the practical tools", () => {
       ["budget:pace", "warn"], // 40% by the 4th 23:00 of 31 days: ~5× by the end
     ]);
     expect(a[0].text).toBe("over is over its monthly budget: 120% used");
+  });
+
+  test("expiry alerts: gone first, then the nearest, none beyond a week", () => {
+    const calls = [mk(t(12, 4), { callerKeyId: "a", callerKeyName: "alpha" }), mk(t(12, 4), { callerKeyId: "b", callerKeyName: "beta" })];
+    const u = usage(calls, { preset: "today" });
+    const a = expiryAlerts(u, { keyExpiry: { a: "2026-12-06", b: "2026-12-01", c: "2026-12-04", far: "2027-01-30" } }, en);
+    expect(a.map((x) => [x.id, x.level])).toEqual([
+      ["expiry:b", "bad"],
+      ["expiry:c", "warn"],
+      ["expiry:a", "warn"],
+    ]);
+    expect(a[1].text).toBe("c expires today (2026-12-04)");
+    expect(a[2].text).toBe("alpha expires in 2 days (2026-12-06)");
+  });
+
+  test("the leaderboard leaves out calls without a key unless asked", () => {
+    const calls = [mk(t(12, 4), { callerKeyId: "a", callerKeyName: "alpha" }), mk(t(12, 4), { input: 99_000 })];
+    const u = usage(calls, { preset: "today" });
+    expect(leaderboard(u, "total").map((s) => s.row.id)).toEqual(["a"]);
+    expect(leaderboard(u, "total")[0].share).toBe(1);
+    expect(leaderboard(u, "total", true).map((s) => s.row.id)).toEqual(["none", "a"]);
   });
 
   test("an upstream failing a fifth of today's calls", () => {

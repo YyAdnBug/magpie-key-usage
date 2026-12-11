@@ -123,9 +123,12 @@ export interface Standing {
 
 // The gateway keys ranked over the picked range, each against its place in
 // the span before it.
-export function leaderboard(u: Usage, by: BoardBy): Standing[] {
+// Calls without a gateway key (this computer's own agents) are left out
+// unless `noKey` asks for them.
+export function leaderboard(u: Usage, by: BoardBy, noKey = false): Standing[] {
+  const keys = noKey ? u.dimensions.key : u.dimensions.key.filter((r) => r.kind !== "none");
   // by errors: every key with calls, the ones without errors last
-  const live = u.dimensions.key.filter((r) => (by === "errors" ? r.windows.range.calls : boardValue(r.windows.range, by)) > 0);
+  const live = keys.filter((r) => (by === "errors" ? r.windows.range.calls : boardValue(r.windows.range, by)) > 0);
   const rank = (rows: Row[], v: (r: Row) => number) =>
     new Map(
       [...rows]
@@ -133,7 +136,7 @@ export function leaderboard(u: Usage, by: BoardBy): Standing[] {
         .sort((a, b) => v(b) - v(a))
         .map((r, i) => [r.id, i + 1]),
     );
-  const before = rank(u.dimensions.key, (r) => boardValue(r.prev, by));
+  const before = rank(keys, (r) => boardValue(r.prev, by));
   const sorted = [...live].sort((a, b) => boardValue(b.windows.range, by) - boardValue(a.windows.range, by) || b.windows.range.calls - a.windows.range.calls);
   const total = sorted.reduce((a, r) => a + boardValue(r.windows.range, by), 0);
   const top = sorted.length ? boardValue(sorted[0].windows.range, by) : 0;

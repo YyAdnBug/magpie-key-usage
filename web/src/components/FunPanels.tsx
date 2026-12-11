@@ -1,64 +1,21 @@
-// The range "for scale" — tokens as books, reading time and coffee — and
-// the key leaderboard.
-import { useState } from "react";
-import { BookOpen, Clock, Coffee, Crown, Wallet, Globe, Keyboard, Library, MessageSquare, PenLine, Shuffle, type LucideIcon } from "lucide-react";
-import { Button } from "@/components/ui/button";
-import { Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+// The key leaderboard.
+import { CalendarClock, Crown, Info, Wallet } from "lucide-react";
+import { Card, CardAction, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Label } from "@/components/ui/label";
+import { Switch } from "@/components/ui/switch";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { useCtx } from "@/lib/context";
 import { Spark } from "@/charts/Spark";
-import { forScale, leaderboard, type BoardBy, type ScaleId, type Standing } from "@/lib/fun";
+import { leaderboard, type BoardBy, type Standing } from "@/lib/fun";
 import { budgetUse } from "@/lib/tools";
 import { delta, deltaText, prevName, rangeName, rowLabel } from "@/lib/model";
 import { cn } from "@/lib/utils";
 import { compact, full, money, pct } from "@shared/format";
+import { daysLeft, expiryState } from "@shared/expiry";
 import { totalTokens } from "@shared/metrics";
 
 const Sub = ({ children }: { children: React.ReactNode }) => <span className="ml-1.5 text-[11px] font-normal text-muted-foreground">· {children}</span>;
-
-const ICONS: Record<ScaleId, LucideIcon> = { threeBody: BookOpen, reading: Clock, coffee: Coffee, theses: PenLine, redChamber: Library, wiki: Globe, typing: Keyboard, harry: BookOpen, posts: MessageSquare };
-const SHOWN = 5;
-
-export function FunFacts() {
-  const { u, w, f } = useCtx();
-  const [at, setAt] = useState(0);
-  const all = forScale(u.totals.range, f, w).map(({ id, text }) => ({ text, Icon: ICONS[id] }));
-  const n = all.length;
-  const shown = n <= SHOWN ? all : Array.from({ length: SHOWN }, (_, i) => all[(at + i) % n]);
-  return (
-    <Card className="gap-2">
-      <CardHeader className="flex items-center gap-2">
-        <CardTitle className="mr-auto">
-          {w.funFacts}
-          <Sub>{rangeName(u, w)}</Sub>
-        </CardTitle>
-        {n > SHOWN && (
-          <CardAction>
-            <Button variant="ghost" size="sm" onClick={() => setAt((at + SHOWN) % n)}>
-              <Shuffle />
-              {w.shuffle}
-            </Button>
-          </CardAction>
-        )}
-      </CardHeader>
-      <CardContent className="grid gap-2">
-        {!n ? (
-          <div className="py-6 text-center text-xs text-muted-foreground">{w.noCalls}</div>
-        ) : (
-          shown.map(({ text, Icon }) => (
-            <div key={text} className="flex items-center gap-2.5 rounded-lg bg-muted/50 px-2.5 py-2 animate-in fade-in">
-              <span className="grid size-7 shrink-0 place-items-center rounded-md bg-primary/10 text-primary">
-                <Icon className="size-3.5" />
-              </span>
-              <span className="text-[12.5px] leading-snug">{text}</span>
-            </div>
-          ))
-        )}
-        <CardDescription className="text-[10.5px]">{w.funNote}</CardDescription>
-      </CardContent>
-    </Card>
-  );
-}
 
 const MEDALS = ["bg-amber-400 text-amber-950", "bg-slate-300 text-slate-800", "bg-orange-300 text-orange-950"];
 
@@ -68,7 +25,8 @@ export function KeyBoard() {
   const { u, w, f, color, prefs, setPrefs } = useCtx();
   const by: BoardBy = prefs.boardBy ?? "total";
   const setBy = (v: BoardBy) => setPrefs({ boardBy: v });
-  const list = leaderboard(u, by);
+  const noKey = prefs.boardNoKey ?? false;
+  const list = leaderboard(u, by, noKey);
   const show = (v: number) => (by === "cost" ? money(v, f) : by === "calls" || by === "errors" ? full(v) : compact(v, f));
   const name = (s: Standing) => rowLabel(s.row, w).name;
   const lead =
@@ -90,7 +48,21 @@ export function KeyBoard() {
           {w.board}
           <Sub>{rangeName(u, w)}</Sub>
         </CardTitle>
-        <CardAction>
+        <CardAction className="flex flex-wrap items-center gap-3">
+          <div className="flex items-center gap-1.5">
+            <Switch id="board-nokey" size="sm" checked={noKey} onCheckedChange={(v) => setPrefs({ boardNoKey: v })} />
+            <Label htmlFor="board-nokey" className="text-xs font-normal text-muted-foreground">
+              {w.boardNoKey}
+            </Label>
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <button type="button" className="grid size-5 place-items-center rounded text-muted-foreground hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring" aria-label={w.boardNoKeyHint}>
+                  <Info className="size-3.5" />
+                </button>
+              </TooltipTrigger>
+              <TooltipContent className="max-w-72">{w.boardNoKeyHint}</TooltipContent>
+            </Tooltip>
+          </div>
           <ToggleGroup type="single" variant="outline" size="sm" value={by} onValueChange={(v) => v && setBy(v as BoardBy)}>
             <ToggleGroupItem value="total">{w.byTokens}</ToggleGroupItem>
             <ToggleGroupItem value="calls">{w.m_calls}</ToggleGroupItem>
@@ -109,7 +81,7 @@ export function KeyBoard() {
         {!list.length ? (
           <div className="py-6 text-center text-xs text-muted-foreground">{w.noCalls}</div>
         ) : (
-          <ol className="max-h-[400px] overflow-auto pr-1">
+          <ol className="-mx-4 max-h-[400px] overflow-auto px-4">
             {list.map((s) => {
               const d = delta(s.value, s.prev);
               const move = s.prevRank == null ? null : s.prevRank - s.rank;
@@ -132,6 +104,7 @@ export function KeyBoard() {
                       >
                         {move == null ? w.rankNew : move > 0 ? `▲${move}` : move < 0 ? `▼${-move}` : "–"}
                       </span>
+                      <ExpiryTag id={s.row.id} />
                       <b className="ml-auto shrink-0 text-[13px] font-semibold tabular-nums">{show(s.value)}</b>
                     </div>
                     <div className="mt-1 h-1.5 overflow-hidden rounded-full bg-muted">
@@ -198,5 +171,27 @@ function BudgetLine({ row }: { row: Standing["row"] }) {
       </span>
       <span className="truncate">{parts}</span>
     </div>
+  );
+}
+
+// The key's last day, from 7 days before it and after it.
+function ExpiryTag({ id }: { id: string }) {
+  const { u, w, prefs } = useCtx();
+  const day = prefs.keyExpiry?.[id];
+  const state = expiryState(day, u.startDays.today);
+  if (!day || !state) return null;
+  const n = daysLeft(day, u.startDays.today);
+  const text = state === "expired" ? w.expiredTag : state === "today" ? w.expiresToday : w.daysLeft(n);
+  return (
+    <span
+      title={w.expiresOn(day)}
+      className={cn(
+        "flex shrink-0 items-center gap-0.5 rounded px-1 text-[10px] font-semibold tabular-nums",
+        state === "expired" ? "bg-destructive/15 text-destructive" : state === "ok" ? "text-muted-foreground" : "bg-up/15 text-up",
+      )}
+    >
+      <CalendarClock className="size-2.5" />
+      {text}
+    </span>
   );
 }

@@ -114,7 +114,7 @@ function CompareDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (o
             <TabsTrigger value="items">{w.cmpItems}</TabsTrigger>
           </TabsList>
         </Tabs>
-        <div className="min-h-0 flex-1 overflow-auto">
+        <div className="-mx-6 min-h-0 flex-1 overflow-auto px-6">
           {tab === "spans" ? (
             <div className="grid gap-4">
               <div className="flex flex-wrap items-center gap-2 text-xs">

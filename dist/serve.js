@@ -648,6 +648,13 @@ function pct(x, digits = 1) {
   return `${(x * 100).toFixed(digits).replace(/\.0+$/, "")}%`;
 }
 
+// src/shared/expiry.ts
+var dayNo = (k) => Math.round(Date.UTC(Number(k.slice(0, 4)), Number(k.slice(5, 7)) - 1, Number(k.slice(8, 10))) / 864e5);
+function daysLeft(expiry, today) {
+  return dayNo(expiry) - dayNo(today);
+}
+var SOON_DAYS = 7;
+
 // src/digest.ts
 function platformOf(url) {
   let host = "";
@@ -691,6 +698,8 @@ var T = {
     errors: (n, rate) => `Errors: ${n} (${rate})`,
     worst: (name, rate) => `most from ${name} (${rate})`,
     budget: (name, p) => `${name} has used ${p} of its monthly budget`,
+    expired: (name, day) => `${name} expired on ${day}`,
+    expires: (name, day, n) => n === 0 ? `${name} expires today (${day})` : `${name} expires in ${n} day${n === 1 ? "" : "s"} (${day})`,
     none: "No calls yesterday.",
     noKey: "No gateway key"
   },
@@ -707,6 +716,8 @@ var T = {
     errors: (n, rate) => `\u9519\u8BEF ${n} \u6B21\uFF08${rate}\uFF09`,
     worst: (name, rate) => `\u9519\u8BEF\u7387\u6700\u9AD8\u7684\u4E0A\u6E38\uFF1A${name}\uFF08${rate}\uFF09`,
     budget: (name, p) => `${name} \u672C\u6708\u9884\u7B97\u5DF2\u7528 ${p}`,
+    expired: (name, day) => `${name} \u5DF2\u4E8E ${day} \u8FC7\u671F`,
+    expires: (name, day, n) => n === 0 ? `${name} \u4ECA\u5929\u5230\u671F\uFF08${day}\uFF09` : `${name} \u8FD8\u6709 ${n} \u5929\u5230\u671F\uFF08${day}\uFF09`,
     none: "\u6628\u5929\u6CA1\u6709\u8C03\u7528\u3002",
     noKey: "\u65E0\u7F51\u5173 Key"
   }
@@ -718,12 +729,19 @@ function digestText(u, display, prefs = {}) {
   const t = u.totals.range;
   const p = u.prev.range;
   const title = w.title(u.range.fromDay);
-  if (!t.calls && !totalTokens(t)) return { title, text: `${title}
-${w.none}` };
+  const name = (r) => r.kind === "none" ? w.noKey : r.label;
+  const ending = [];
+  for (const [id, day] of Object.entries(prefs.keyExpiry ?? {})) {
+    const n = daysLeft(day, u.startDays.today);
+    if (n > SOON_DAYS) continue;
+    const row = u.dimensions.key.find((r) => r.id === id);
+    const who = row ? name(row) : id;
+    ending.push(n < 0 ? w.expired(who, day) : w.expires(who, day, n));
+  }
+  if (!t.calls && !totalTokens(t)) return { title, text: [title, w.none, ...ending].join("\n") };
   const tok = totalTokens(t);
   const before = totalTokens(p);
   const change = before ? `${tok >= before ? "\u2191" : "\u2193"}${pct(Math.abs(tok - before) / before, 0)}` : w.newly;
-  const name = (r) => r.kind === "none" ? w.noKey : r.label;
   const lines = [
     `${w.total} ${compact(tok, f)}\uFF08${w.vs} ${change}\uFF09\xB7 ${t.calls.toLocaleString("en-US")} ${w.calls} \xB7 ${w.cost} ${money(t.cost, f)} \xB7 ${w.hit} ${pct(t.input + t.cacheRead + t.cacheWrite ? t.cacheRead / (t.input + t.cacheRead + t.cacheWrite) : null, 0)}`
   ];
@@ -741,6 +759,7 @@ ${w.none}` };
     const used = Math.max(b.tokens ? totalTokens(r.windows.month) / b.tokens : 0, b.cost ? r.windows.month.cost / b.cost : 0);
     if (used >= 0.8) lines.push(w.budget(name(r), pct(used, 0)));
   }
+  lines.push(...ending);
   if (w === T.en) for (let i = 0; i < lines.length; i += 1) lines[i] = lines[i].replace(/（/g, " (").replace(/）/g, ")").replace(/：/g, ": ").replace(/；/g, "; ");
   return { title, text: [title, ...lines].join("\n") };
 }
@@ -1330,7 +1349,8 @@ var ok = {
   units: (v) => ["auto", "zh", "en"].includes(v),
   live: (v) => typeof v === "boolean",
   boardBy: (v) => ["total", "calls", "cost", "errors"].includes(v),
-  healthBy: (v) => ["upstream", "model"].includes(v)
+  healthBy: (v) => ["upstream", "model"].includes(v),
+  boardNoKey: (v) => typeof v === "boolean"
 };
 function cleanBudget(raw) {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
@@ -1364,6 +1384,13 @@ function cleanPrefs(raw) {
       if (id && id.length <= 400 && one && Object.keys(one).length) kb[id] = one;
     }
     out.keyBudgets = kb;
+  }
+  if (r.keyExpiry && typeof r.keyExpiry === "object" && !Array.isArray(r.keyExpiry)) {
+    const ke = {};
+    for (const [id, v] of Object.entries(r.keyExpiry).slice(0, 500)) {
+      if (id && id.length <= 400 && typeof v === "string" && /^\d{4}-\d{2}-\d{2}$/.test(v)) ke[id] = v;
+    }
+    out.keyExpiry = ke;
   }
   return out;
 }

@@ -5,6 +5,7 @@
 
 import { totalTokens } from "./shared/metrics";
 import { compact, fmtOf, money, pct } from "./shared/format";
+import { daysLeft, SOON_DAYS } from "./shared/expiry";
 import type { Display, Prefs, Row, Usage } from "./shared/types";
 
 export type Platform = "feishu" | "slack" | "wecom" | "dingtalk" | "discord" | "generic";
@@ -57,6 +58,8 @@ const T = {
     errors: (n: number, rate: string) => `Errors: ${n} (${rate})`,
     worst: (name: string, rate: string) => `most from ${name} (${rate})`,
     budget: (name: string, p: string) => `${name} has used ${p} of its monthly budget`,
+    expired: (name: string, day: string) => `${name} expired on ${day}`,
+    expires: (name: string, day: string, n: number) => (n === 0 ? `${name} expires today (${day})` : `${name} expires in ${n} day${n === 1 ? "" : "s"} (${day})`),
     none: "No calls yesterday.",
     noKey: "No gateway key",
   },
@@ -73,6 +76,8 @@ const T = {
     errors: (n: number, rate: string) => `错误 ${n} 次（${rate}）`,
     worst: (name: string, rate: string) => `错误率最高的上游：${name}（${rate}）`,
     budget: (name: string, p: string) => `${name} 本月预算已用 ${p}`,
+    expired: (name: string, day: string) => `${name} 已于 ${day} 过期`,
+    expires: (name: string, day: string, n: number) => (n === 0 ? `${name} 今天到期（${day}）` : `${name} 还有 ${n} 天到期（${day}）`),
     none: "昨天没有调用。",
     noKey: "无网关 Key",
   },
@@ -88,11 +93,20 @@ export function digestText(u: Usage, display: Display, prefs: Prefs = {}): { tit
   const t = u.totals.range;
   const p = u.prev.range;
   const title = w.title(u.range.fromDay);
-  if (!t.calls && !totalTokens(t)) return { title, text: `${title}\n${w.none}` };
+  const name = (r: Row) => (r.kind === "none" ? w.noKey : r.label);
+  // keys at or near their last day: said even on a day with no calls
+  const ending: string[] = [];
+  for (const [id, day] of Object.entries(prefs.keyExpiry ?? {})) {
+    const n = daysLeft(day, u.startDays.today);
+    if (n > SOON_DAYS) continue;
+    const row = u.dimensions.key.find((r) => r.id === id);
+    const who = row ? name(row) : id;
+    ending.push(n < 0 ? w.expired(who, day) : w.expires(who, day, n));
+  }
+  if (!t.calls && !totalTokens(t)) return { title, text: [title, w.none, ...ending].join("\n") };
   const tok = totalTokens(t);
   const before = totalTokens(p);
   const change = before ? `${tok >= before ? "↑" : "↓"}${pct(Math.abs(tok - before) / before, 0)}` : w.newly;
-  const name = (r: Row) => (r.kind === "none" ? w.noKey : r.label);
   const lines = [
     `${w.total} ${compact(tok, f)}（${w.vs} ${change}）· ${t.calls.toLocaleString("en-US")} ${w.calls} · ${w.cost} ${money(t.cost, f)} · ${w.hit} ${pct(t.input + t.cacheRead + t.cacheWrite ? t.cacheRead / (t.input + t.cacheRead + t.cacheWrite) : null, 0)}`,
   ];
@@ -113,6 +127,7 @@ export function digestText(u: Usage, display: Display, prefs: Prefs = {}): { tit
     const used = Math.max(b.tokens ? totalTokens(r.windows.month) / b.tokens : 0, b.cost ? r.windows.month.cost / b.cost : 0);
     if (used >= 0.8) lines.push(w.budget(name(r), pct(used, 0)));
   }
+  lines.push(...ending);
   if (w === T.en) for (let i = 0; i < lines.length; i += 1) lines[i] = lines[i].replace(/（/g, " (").replace(/）/g, ")").replace(/：/g, ": ").replace(/；/g, "; ");
   return { title, text: [title, ...lines].join("\n") };
 }
